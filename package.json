@@ -1,0 +1,1 @@
+{"description":"Collects hearts, emojis, comments, and Lantern Call pings for Our Quest so totals are shared across every visitor's phone.","engines":{"node":">=18"},"main":"server.js","name":"our-quest-activity-service","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
