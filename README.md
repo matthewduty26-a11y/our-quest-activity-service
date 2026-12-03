@@ -30,6 +30,13 @@ and an anonymous per-device ID generated in the visitor's browser.
 | GET    | `/health` | Returns `{"ok":true}` — used to check the service is up. |
 | POST   | `/event`  | Records one event. JSON body: `{"type":"heart","area":"Village Wall","deviceId":"..."}`. `type` must be one of `heart`, `emoji`, `comment`, `ping`, `answered` — anything else gets a `400`. |
 | GET    | `/totals` | Returns overall counts per type, counts per area per type, the number of distinct devices seen, and a `lastUpdated` timestamp. |
+| POST   | `/post`   | Stores a Quest Scroll (Village Wall) post so it travels to every phone. JSON body: `{"deviceId":"...","name":"...","text":"..."}` (`name` optional, defaults to "Anonymous"; `ts` optional). Text must be non-empty, max 2,000 chars. Returns `{"ok":true,"post":{...}}` with the server-assigned `id`. At most 500 posts are stored (oldest roll off). |
+| GET    | `/posts`  | Returns `{"ok":true,"posts":[...],"count":n}` — stored wall posts, **newest first**, at most 200. Each post carries a `commentCount`. |
+| POST   | `/comment` | Stores a comment. JSON body: `{"deviceId":"...","postId":"...","name":"...","text":"..."}`. `postId` may be a server post id **or a built-in site post id (any string)** — comments key off the string either way, so built-in posts accept comments too. Same text rules as `/post`. Returns `{"ok":true,"comment":{...}}`. At most 5,000 comments stored in total (oldest roll off). |
+| GET    | `/comments?postId=X` | Returns `{"ok":true,"postId":"X","comments":[...],"count":n}` for one post, **oldest first**. With no `postId`, returns `{"ok":true,"commentsByPost":{postId:[...]}}` — every stored thread in one map. |
+
+The content endpoints (`/post`, `/comment`) carry words only — they do **not**
+change the counters. Counts keep flowing through `/event` exactly as before.
 
 ### Example
 
