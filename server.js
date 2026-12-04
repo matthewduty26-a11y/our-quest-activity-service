@@ -6,8 +6,10 @@
 // Node.js built-in modules only — no npm dependencies.
 
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
 const DATA_FILE = path.join(__dirname, 'data.json');
@@ -33,6 +35,7 @@ function emptyState() {
     devices: {}, // deviceId -> last seen ISO timestamp (count of known devices only; no personal data)
     posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts }
     comments: [], // wall comments, oldest first: { id, postId, deviceId, name, text, ts }
+    pushSubs: [], // web-push subscriptions: { endpoint, keys: { p256dh, auth } }
     lastUpdated: null,
     startedAt: new Date().toISOString(),
   };
@@ -63,6 +66,13 @@ function cleanStoredComment(c) {
   };
 }
 
+function cleanStoredSub(s) {
+  if (!s || typeof s !== 'object') return null;
+  if (typeof s.endpoint !== 'string' || !s.endpoint.startsWith('https://')) return null;
+  if (!s.keys || typeof s.keys.p256dh !== 'string' || typeof s.keys.auth !== 'string') return null;
+  return { endpoint: s.endpoint, keys: { p256dh: s.keys.p256dh, auth: s.keys.auth } };
+}
+
 function loadState() {
   try {
     const raw = fs.readFileSync(DATA_FILE, 'utf8');
@@ -81,6 +91,9 @@ function loadState() {
       }
       if (Array.isArray(parsed.comments)) {
         state.comments = parsed.comments.map(cleanStoredComment).filter(Boolean).slice(-MAX_COMMENTS_STORED);
+      }
+      if (Array.isArray(parsed.pushSubs)) {
+        state.pushSubs = parsed.pushSubs.map(cleanStoredSub).filter(Boolean).slice(-500);
       }
       if (parsed.lastUpdated) state.lastUpdated = parsed.lastUpdated;
       if (parsed.startedAt) state.startedAt = parsed.startedAt;
@@ -229,6 +242,210 @@ function publicPost(p) {
     commentCount: commentCountFor(p.id),
   };
 }
+
+// ---------- web push (the buzz) ----------
+// VAPID public key is public by design and lives here. The private key
+// NEVER goes in the code or the repo: it is read from the VAPID_PRIVATE_JWK
+// environment variable on the host. Without it, /push/key answers 503 and
+// the site keeps ringing in-page only.
+
+const VAPID_PUBLIC_KEY =
+  'BMZ3SwrETv_GeGD2PtSrmmcV3P-4HxDOwc5u0bWo70jlhotrYKwL8hL0jt4IIaLq3nKGQygFcwFGt72l_JNbMm4';
+const VAPID_SUBJECT = 'mailto:matthewduty26@gmail.com';
+
+function vapidPrivateKey() {
+  const raw = process.env.VAPID_PRIVATE_JWK;
+  if (!raw) return null;
+  try {
+    return crypto.createPrivateKey({ key: JSON.parse(raw), format: 'jwk' });
+  } catch (err) {
+    console.error('VAPID_PRIVATE_JWK is set but unusable:', err.message);
+    return null;
+  }
+}
+
+function b64url(buf) {
+  return Buffer.from(buf).toString('base64url');
+}
+
+function vapidJwt(audience, privateKey) {
+  const header = b64url(JSON.stringify({ typ: 'JWT', alg: 'ES256' }));
+  const payload = b64url(
+    JSON.stringify({
+      aud: audience,
+      exp: Math.floor(Date.now() / 1000) + 12 * 60 * 60,
+      sub: VAPID_SUBJECT,
+    })
+  );
+  const signingInput = header + '.' + payload;
+  const sig = crypto.sign('sha256', Buffer.from(signingInput), {
+    key: privateKey,
+    dsaEncoding: 'ieee-p1363',
+  });
+  return signingInput + '.' + b64url(sig);
+}
+
+function hmac(key, data) {
+  return crypto.createHmac('sha256', key).update(data).digest();
+}
+
+// RFC 8291 aes128gcm payload encryption, Node built-ins only.
+function encryptPushPayload(sub, payloadText) {
+  const uaPublic = Buffer.from(sub.keys.p256dh, 'base64url');
+  const authSecret = Buffer.from(sub.keys.auth, 'base64url');
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.generateKeys();
+  const serverPublic = ecdh.getPublicKey(null, 'uncompressed');
+  const sharedSecret = ecdh.computeSecret(uaPublic);
+
+  const ikm = hmac(
+    hmac(authSecret, sharedSecret),
+    Buffer.concat([
+      Buffer.from('WebPush: info\0', 'utf8'),
+      uaPublic,
+      serverPublic,
+      Buffer.from([1]),
+    ])
+  );
+  const salt = crypto.randomBytes(16);
+  const prk = hmac(salt, ikm);
+  const cek = hmac(
+    prk,
+    Buffer.concat([Buffer.from('Content-Encoding: aes128gcm\0', 'utf8'), Buffer.from([1])])
+  ).subarray(0, 16);
+  const nonce = hmac(
+    prk,
+    Buffer.concat([Buffer.from('Content-Encoding: nonce\0', 'utf8'), Buffer.from([1])])
+  ).subarray(0, 12);
+
+  const plain = Buffer.concat([Buffer.from(payloadText, 'utf8'), Buffer.from([2])]);
+  const cipher = crypto.createCipheriv('aes-128-gcm', cek, nonce);
+  const ciphertext = Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
+
+  const rs = Buffer.alloc(4);
+  rs.writeUInt32BE(4096, 0);
+  return Buffer.concat([salt, rs, Buffer.from([serverPublic.length]), serverPublic, ciphertext]);
+}
+
+function sendPush(sub, payloadText) {
+  return new Promise((resolve) => {
+    const privateKey = vapidPrivateKey();
+    if (!privateKey) return resolve({ ok: false, error: 'push not configured' });
+    let endpoint;
+    try {
+      endpoint = new URL(sub.endpoint);
+    } catch (err) {
+      return resolve({ ok: false, error: 'bad endpoint' });
+    }
+    let body;
+    let jwt;
+    try {
+      body = encryptPushPayload(sub, payloadText);
+      jwt = vapidJwt(endpoint.origin, privateKey);
+    } catch (err) {
+      return resolve({ ok: false, error: 'encrypt/sign failed: ' + err.message });
+    }
+    const req = https.request(
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'vapid t=' + jwt + ', k=' + VAPID_PUBLIC_KEY,
+          'Content-Encoding': 'aes128gcm',
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': body.length,
+          TTL: '60',
+        },
+      },
+      (res) => {
+        res.resume();
+        res.on('end', () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode }));
+      }
+    );
+    req.on('error', (err) => resolve({ ok: false, error: err.message }));
+    req.write(body);
+    req.end();
+  });
+}
+
+// Buzz every subscribed phone about a call. Dead subscriptions
+// (404/410 from the push service) are dropped from the list.
+async function pushBuzzAll(name) {
+  const payload = JSON.stringify({
+    title: 'Our Quest — incoming call',
+    body: name + ' is calling you on Our Quest. Open Our Quest to answer.',
+  });
+  const results = await Promise.all(state.pushSubs.map((s) => sendPush(s, payload)));
+  let sent = 0;
+  let changed = false;
+  results.forEach((r, i) => {
+    if (r.ok) sent += 1;
+    if (r.status === 404 || r.status === 410) {
+      state.pushSubs[i] = null;
+      changed = true;
+    }
+  });
+  if (changed) {
+    state.pushSubs = state.pushSubs.filter(Boolean);
+    saveState();
+  }
+  return sent;
+}
+
+// ---------- live ring channel (Server-Sent Events) ----------
+// Pages that are OPEN hold one /events stream each, keyed by deviceId.
+// A POST /ring pushes a "ring" event down the callee's stream instantly —
+// no polling — so an incoming call can light up the phone button right
+// away. Streams are memory-only: nothing about a ring is stored, and a
+// redeploy simply drops live streams (pages reconnect on their own).
+
+const sseClients = new Map(); // deviceId -> Set<res>
+
+function sseSend(res, event, data) {
+  try {
+    res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
+  } catch (err) {
+    // Stream already gone; the close handler cleans the registry up.
+  }
+}
+
+function sseDeliver(deviceId, event, data) {
+  const set = sseClients.get(deviceId);
+  if (!set) return 0;
+  let n = 0;
+  for (const res of set) {
+    sseSend(res, event, data);
+    n += 1;
+  }
+  return n;
+}
+
+function sseBroadcastOthers(exceptDeviceId, event, data) {
+  let n = 0;
+  for (const [id, set] of sseClients) {
+    if (id === exceptDeviceId) continue;
+    for (const res of set) {
+      sseSend(res, event, data);
+      n += 1;
+    }
+  }
+  return n;
+}
+
+// Keepalive: a comment line every 25s keeps proxies from idling the
+// stream out (research: stay under the ~100s idle limits) and lets dead
+// streams surface as write errors.
+setInterval(() => {
+  for (const set of sseClients.values()) {
+    for (const res of set) {
+      try {
+        res.write(': keepalive\n\n');
+      } catch (err) {
+        // cleaned up by the close handler
+      }
+    }
+  }
+}, 25000);
 
 // ---------- server ----------
 
@@ -464,6 +681,111 @@ const server = http.createServer((req, res) => {
       commentsByPost[c.postId].push(c);
     }
     sendJson(res, 200, { ok: true, commentsByPost });
+    return;
+  }
+
+  // ---------- web push endpoints ----------
+
+  if (req.method === 'GET' && pathname === '/push/key') {
+    if (!vapidPrivateKey()) {
+      sendJson(res, 503, { ok: false, error: 'push is not configured on the server yet' });
+      return;
+    }
+    sendJson(res, 200, { ok: true, publicKey: VAPID_PUBLIC_KEY });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/push/subscribe') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const sub = cleanStoredSub(body);
+      if (!sub) {
+        sendJson(res, 400, { ok: false, error: 'a subscription with an https endpoint and keys is required' });
+        return;
+      }
+      const existing = state.pushSubs.findIndex((s) => s.endpoint === sub.endpoint);
+      if (existing >= 0) state.pushSubs[existing] = sub;
+      else state.pushSubs.push(sub);
+      while (state.pushSubs.length > 500) state.pushSubs.shift();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, { ok: true, subscriptions: state.pushSubs.length });
+    });
+    return;
+  }
+
+  // ---------- live ring channel endpoints ----------
+
+  if (req.method === 'GET' && pathname === '/events') {
+    const deviceId = cleanField(url.searchParams.get('deviceId'));
+    if (!deviceId) {
+      sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      'Access-Control-Allow-Origin': '*',
+      'X-Accel-Buffering': 'no',
+    });
+    if (!sseClients.has(deviceId)) sseClients.set(deviceId, new Set());
+    sseClients.get(deviceId).add(res);
+    state.devices[deviceId] = new Date().toISOString();
+    sseSend(res, 'hello', { ok: true, online: sseClients.size });
+    req.on('close', () => {
+      const set = sseClients.get(deviceId);
+      if (set) {
+        set.delete(res);
+        if (set.size === 0) sseClients.delete(deviceId);
+      }
+    });
+    return;
+  }
+
+  // POST /ring { deviceId, name, to? } — ring one device, or every other
+  // open page when "to" is omitted (the town model: Lantern Call rings
+  // your people; pages show the caller's name either way).
+  // POST /ring-end { deviceId, name, to? } — stop the ringing (answered,
+  // declined, or caller hung up).
+  if (req.method === 'POST' && (pathname === '/ring' || pathname === '/ring-end')) {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const name = cleanField(body.name) || 'Someone';
+      const to = cleanField(body.to);
+      const event = pathname === '/ring' ? 'ring' : 'ring-end';
+      const payload = { from: deviceId, name, ts: new Date().toISOString() };
+      const delivered = to
+        ? sseDeliver(to, event, payload)
+        : sseBroadcastOthers(deviceId, event, payload);
+      if (pathname === '/ring') {
+        // The buzz: also wake subscribed phones whose page is closed.
+        pushBuzzAll(name)
+          .then((buzzed) => sendJson(res, 200, { ok: true, delivered, buzzed }))
+          .catch(() => sendJson(res, 200, { ok: true, delivered, buzzed: 0 }));
+      } else {
+        sendJson(res, 200, { ok: true, delivered });
+      }
+    });
     return;
   }
 
