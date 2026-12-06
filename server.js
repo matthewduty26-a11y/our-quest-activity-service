@@ -33,8 +33,8 @@ function emptyState() {
     totals: { heart: 0, emoji: 0, comment: 0, ping: 0, answered: 0 },
     areas: {}, // area -> { heart, emoji, comment, ping, answered }
     devices: {}, // deviceId -> last seen ISO timestamp (count of known devices only; no personal data)
-    posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts }
-    comments: [], // wall comments, oldest first: { id, postId, deviceId, name, text, ts }
+    posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts, edited }
+    comments: [], // wall comments, oldest first: { id, postId, deviceId, name, text, ts, edited }
     pushSubs: [], // web-push subscriptions: { endpoint, keys: { p256dh, auth } }
     lastUpdated: null,
     startedAt: new Date().toISOString(),
@@ -50,6 +50,7 @@ function cleanStoredPost(p) {
     name: typeof p.name === 'string' ? p.name : 'Anonymous',
     text: p.text,
     ts: typeof p.ts === 'string' ? p.ts : null,
+    edited: typeof p.edited === 'string' ? p.edited : null,
   };
 }
 
@@ -63,6 +64,7 @@ function cleanStoredComment(c) {
     name: typeof c.name === 'string' ? c.name : 'Anonymous',
     text: c.text,
     ts: typeof c.ts === 'string' ? c.ts : null,
+    edited: typeof c.edited === 'string' ? c.edited : null,
   };
 }
 
@@ -239,6 +241,7 @@ function publicPost(p) {
     name: p.name,
     text: p.text,
     ts: p.ts,
+    edited: p.edited || null,
     commentCount: commentCountFor(p.id),
   };
 }
@@ -597,6 +600,7 @@ const server = http.createServer((req, res) => {
         name: cleanField(body.name) || 'Anonymous',
         text,
         ts: cleanTs(body.ts) || new Date().toISOString(),
+        edited: null, // set to an ISO timestamp by POST /post/edit
       };
       state.posts.push(post);
       while (state.posts.length > MAX_POSTS_STORED) state.posts.shift();
@@ -654,6 +658,7 @@ const server = http.createServer((req, res) => {
         name: cleanField(body.name) || 'Anonymous',
         text,
         ts: cleanTs(body.ts) || new Date().toISOString(),
+        edited: null, // set to an ISO timestamp by POST /comment/edit
       };
       state.comments.push(comment);
       while (state.comments.length > MAX_COMMENTS_STORED) state.comments.shift();
@@ -681,6 +686,200 @@ const server = http.createServer((req, res) => {
       commentsByPost[c.postId].push(c);
     }
     sendJson(res, 200, { ok: true, commentsByPost });
+    return;
+  }
+
+  // ---------- wall content: edit & erase ----------
+  // A person can fix or take back their OWN wall posts and comments: the
+  // deviceId on the request must match the one stored with the content.
+  // Somebody else's words are not yours to touch (403), and content that
+  // is not here answers 404. Erasing a post takes its comments with it.
+  // Messages are NOT wall content and are deliberately out of scope here:
+  // no edit, no erase for messages (House Rule 49 — messages stand).
+
+  if (req.method === 'POST' && pathname === '/post/edit') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+
+      const id = cleanField(body.id);
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'id is required (string, max 128 chars)' });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const post = state.posts.find((p) => p.id === id);
+      if (!post) {
+        sendJson(res, 404, { ok: false, error: 'post not found' });
+        return;
+      }
+      if (post.deviceId !== deviceId) {
+        sendJson(res, 403, { ok: false, error: 'you can only edit your own posts' });
+        return;
+      }
+      const text = cleanText(body.text);
+      if (!text) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'text is required (non-empty string, max ' + MAX_TEXT_LEN + ' chars)',
+        });
+        return;
+      }
+
+      post.text = text;
+      post.edited = new Date().toISOString();
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+
+      sendJson(res, 200, { ok: true, post: publicPost(post) });
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/post/delete') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+
+      const id = cleanField(body.id);
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'id is required (string, max 128 chars)' });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const ix = state.posts.findIndex((p) => p.id === id);
+      if (ix < 0) {
+        sendJson(res, 404, { ok: false, error: 'post not found' });
+        return;
+      }
+      if (state.posts[ix].deviceId !== deviceId) {
+        sendJson(res, 403, { ok: false, error: 'you can only erase your own posts' });
+        return;
+      }
+
+      state.posts.splice(ix, 1);
+      // The post's comments go with it — a thread does not outlive its post.
+      const before = state.comments.length;
+      state.comments = state.comments.filter((c) => c.postId !== id);
+      const removedComments = before - state.comments.length;
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+
+      sendJson(res, 200, { ok: true, id, removedComments });
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/comment/edit') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+
+      const id = cleanField(body.id);
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'id is required (string, max 128 chars)' });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const comment = state.comments.find((c) => c.id === id);
+      if (!comment) {
+        sendJson(res, 404, { ok: false, error: 'comment not found' });
+        return;
+      }
+      if (comment.deviceId !== deviceId) {
+        sendJson(res, 403, { ok: false, error: 'you can only edit your own comments' });
+        return;
+      }
+      const text = cleanText(body.text);
+      if (!text) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'text is required (non-empty string, max ' + MAX_TEXT_LEN + ' chars)',
+        });
+        return;
+      }
+
+      comment.text = text;
+      comment.edited = new Date().toISOString();
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+
+      sendJson(res, 200, { ok: true, comment });
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/comment/delete') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+
+      const id = cleanField(body.id);
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'id is required (string, max 128 chars)' });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const ix = state.comments.findIndex((c) => c.id === id);
+      if (ix < 0) {
+        sendJson(res, 404, { ok: false, error: 'comment not found' });
+        return;
+      }
+      if (state.comments[ix].deviceId !== deviceId) {
+        sendJson(res, 403, { ok: false, error: 'you can only erase your own comments' });
+        return;
+      }
+
+      state.comments.splice(ix, 1);
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+
+      sendJson(res, 200, { ok: true, id });
+    });
     return;
   }
 
