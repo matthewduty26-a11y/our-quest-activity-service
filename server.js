@@ -14,6 +14,7 @@ const crypto = require('crypto');
 const PORT = process.env.PORT || 3000;
 const DATA_FILE = path.join(__dirname, 'data.json');
 
+
 const VALID_TYPES = new Set(['heart', 'emoji', 'comment', 'ping', 'answered']);
 const MAX_BODY_BYTES = 16 * 1024; // events are tiny; reject anything bigger
 const MAX_FIELD_LEN = 128;
@@ -1047,6 +1048,15 @@ const server = http.createServer((req, res) => {
       }
       const room = cleanField(body.room); // null when empty/missing = check-out
       presenceBeat(deviceId, room);
+      // A heartbeat is real activity (added 2026-12-09, counter fix):
+      // count the device among the known devices and let the server's
+      // last-activity time move. Before this, presence was memory-only,
+      // so a whole afternoon of people in rooms left deviceCount and
+      // lastUpdated untouched and the stat charts looked frozen even
+      // while the rooms were busy.
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
       const now = roomsNow();
       sendJson(res, 200, { ok: true, roomsNow: now.roomsNow, inRoomsNow: now.inRoomsNow });
     });
