@@ -450,6 +450,41 @@ setInterval(() => {
   }
 }, 25000);
 
+// ---------- room presence (numbers only, no names) ----------
+// A visitor's browser sends a small heartbeat (POST /presence) every
+// ~30 seconds while a room is open: just its anonymous deviceId and the
+// room's name. We keep, per device, only the room it is in right now
+// and when it last checked in — in memory only, never on disk, never
+// sent back out. What the charts read is a head-count per room, and a
+// device falls off the count ~75 seconds after its last heartbeat, so
+// the numbers are always "in the room right now", never a history.
+
+const PRESENCE_TTL_MS = 75 * 1000;
+const presence = new Map(); // deviceId -> { room, ts } — memory only
+
+function presenceBeat(deviceId, room) {
+  if (!room) {
+    presence.delete(deviceId);
+    return;
+  }
+  presence.set(deviceId, { room, ts: Date.now() });
+}
+
+function roomsNow() {
+  const cutoff = Date.now() - PRESENCE_TTL_MS;
+  const counts = {};
+  let total = 0;
+  for (const [deviceId, p] of presence) {
+    if (p.ts < cutoff) {
+      presence.delete(deviceId);
+      continue;
+    }
+    counts[p.room] = (counts[p.room] || 0) + 1;
+    total += 1;
+  }
+  return { roomsNow: counts, inRoomsNow: total };
+}
+
 // ---------- server ----------
 
 const server = http.createServer((req, res) => {
@@ -475,10 +510,13 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'GET' && pathname === '/totals') {
+    const now = roomsNow();
     sendJson(res, 200, {
       totals: state.totals,
       areas: state.areas,
       deviceCount: Object.keys(state.devices).length,
+      roomsNow: now.roomsNow,
+      inRoomsNow: now.inRoomsNow,
       lastUpdated: state.lastUpdated,
       startedAt: state.startedAt,
     });
@@ -985,6 +1023,41 @@ const server = http.createServer((req, res) => {
         sendJson(res, 200, { ok: true, delivered });
       }
     });
+    return;
+  }
+
+  // ---------- room presence endpoints ----------
+  // POST /presence { deviceId, room } — one heartbeat. An empty or
+  // missing room checks the device out (it left the room / the page
+  // closed). Counts only: the answer carries no device information.
+  if (req.method === 'POST' && pathname === '/presence') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const room = cleanField(body.room); // null when empty/missing = check-out
+      presenceBeat(deviceId, room);
+      const now = roomsNow();
+      sendJson(res, 200, { ok: true, roomsNow: now.roomsNow, inRoomsNow: now.inRoomsNow });
+    });
+    return;
+  }
+
+  // GET /presence — the counts on their own, for anything that does
+  // not want the full /totals payload.
+  if (req.method === 'GET' && pathname === '/presence') {
+    const now = roomsNow();
+    sendJson(res, 200, { ok: true, roomsNow: now.roomsNow, inRoomsNow: now.inRoomsNow });
     return;
   }
 
