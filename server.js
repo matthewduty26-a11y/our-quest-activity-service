@@ -14,7 +14,6 @@ const crypto = require('crypto');
 const PORT = process.env.PORT || 3000;
 const DATA_FILE = path.join(__dirname, 'data.json');
 
-
 const VALID_TYPES = new Set(['heart', 'emoji', 'comment', 'ping', 'answered']);
 const MAX_BODY_BYTES = 16 * 1024; // events are tiny; reject anything bigger
 const MAX_FIELD_LEN = 128;
@@ -33,7 +32,9 @@ function emptyState() {
   return {
     totals: { heart: 0, emoji: 0, comment: 0, ping: 0, answered: 0 },
     areas: {}, // area -> { heart, emoji, comment, ping, answered }
-    devices: {}, // deviceId -> last seen ISO timestamp (count of known devices only; no personal data)
+    devices: {}, // deviceId -> last seen ISO timestamp (devices that DID something: heart/post/ping/presence/friend)
+    visitors: {}, // deviceId -> last entered ISO timestamp (everyone who came through the front door, lookers included)
+    friendAdds: 0, // total friend adds/requests accepted, platform-wide (a count only — no names, no graph)
     posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts, edited }
     comments: [], // wall comments, oldest first: { id, postId, deviceId, name, text, ts, edited }
     pushSubs: [], // web-push subscriptions: { endpoint, keys: { p256dh, auth } }
@@ -89,6 +90,10 @@ function loadState() {
       }
       if (parsed.areas && typeof parsed.areas === 'object') state.areas = parsed.areas;
       if (parsed.devices && typeof parsed.devices === 'object') state.devices = parsed.devices;
+      if (parsed.visitors && typeof parsed.visitors === 'object') state.visitors = parsed.visitors;
+      if (Number.isFinite(parsed.friendAdds) && parsed.friendAdds >= 0) {
+        state.friendAdds = Math.floor(parsed.friendAdds);
+      }
       if (Array.isArray(parsed.posts)) {
         state.posts = parsed.posts.map(cleanStoredPost).filter(Boolean).slice(-MAX_POSTS_STORED);
       }
@@ -516,6 +521,13 @@ const server = http.createServer((req, res) => {
       totals: state.totals,
       areas: state.areas,
       deviceCount: Object.keys(state.devices).length,
+      visitorCount: Object.keys(state.visitors).length,
+      friendAdds: state.friendAdds,
+      countLabels: {
+        visitorCount: 'everyone who came in (entered through the front door, lookers included)',
+        deviceCount: 'devices that did something (heart, post, ping, presence, friend add)',
+        friendAdds: 'friend requests/adds accepted, platform-wide total',
+      },
       roomsNow: now.roomsNow,
       inRoomsNow: now.inRoomsNow,
       lastUpdated: state.lastUpdated,
@@ -1023,6 +1035,66 @@ const server = http.createServer((req, res) => {
       } else {
         sendJson(res, 200, { ok: true, delivered });
       }
+    });
+    return;
+  }
+
+  // ---------- door visits & friend adds (counts only) ----------
+  // POST /visit { deviceId } — a visitor came through the front door.
+  // Matthew's rule (2026-12-11): count EVERYONE who comes in, even if
+  // they only look around and never tap anything. This registers the
+  // device in the visitors set ONLY — it does not touch devices (that
+  // count keeps its meaning: devices that did something) and stores
+  // nothing but the anonymous deviceId and a timestamp.
+  if (req.method === 'POST' && pathname === '/visit') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      state.visitors[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, { ok: true, visitorCount: Object.keys(state.visitors).length });
+    });
+    return;
+  }
+
+  // POST /friend { deviceId, friendId? } — one friend add/request was
+  // accepted on a visitor's device. The chart needs the real platform
+  // total, so this is a plain counter: friendId is accepted for future
+  // use but deliberately NOT stored — no social graph, no names.
+  // A friend add is also "doing something", so the device joins the
+  // devices set like it does for posts and events.
+  if (req.method === 'POST' && pathname === '/friend') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      state.friendAdds += 1;
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, { ok: true, friendAdds: state.friendAdds });
     });
     return;
   }
