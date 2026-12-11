@@ -28,6 +28,12 @@ const MAX_COMMENTS_STORED = 5000; // total across all threads; oldest roll off
 const MAX_MESSAGES_STORED = 5000; // direct messages, total; oldest roll off
 // The profile shapes the platform already offers (oqDotShape in the site):
 const PERSON_SHAPES = new Set(['circle', 'square', 'star', 'heart', 'diamond', 'triangle']);
+// The ringtone ids the site's Sounds screen offers (ringtone library,
+// 2026-12-11). A person's chosen ring id rides in their person record the
+// same way their picture and shape do — it is saved as theirs. Playback
+// itself stays on each person's own device (their Sounds choice); the
+// record simply carries the choice with the person.
+const PERSON_RINGS = new Set(['lantern', 'porch', 'meadow', 'harbor', 'classic', 'bells', 'chimes', 'sunrise', 'stardust', 'quest', 'drumbeat', 'bubbles', 'cuckoo', 'oceanring', 'piano', 'wakeup', 'musicbox', 'night']);
 
 // ---------- persistence ----------
 
@@ -139,6 +145,7 @@ function loadState() {
               name: p.name,
               pic: typeof p.pic === 'string' ? p.pic.slice(0, 512) : '',
               shape: PERSON_SHAPES.has(p.shape) ? p.shape : 'circle',
+              ring: PERSON_RINGS.has(p.ring) ? p.ring : '',
               ts: typeof p.ts === 'string' ? p.ts : null,
             };
           }
@@ -1084,6 +1091,10 @@ const server = http.createServer((req, res) => {
       'Access-Control-Allow-Origin': '*',
       'X-Accel-Buffering': 'no',
     });
+    // Explicit reconnect guidance (Dec 11 speed trim): browsers retry a
+    // dropped stream after ~5s instead of guessing; the 25s comment
+    // heartbeat above keeps the stream itself alive between events.
+    res.write('retry: 5000\n\n');
     if (!sseClients.has(deviceId)) sseClients.set(deviceId, new Set());
     sseClients.get(deviceId).add(res);
     state.devices[deviceId] = new Date().toISOString();
@@ -1154,8 +1165,10 @@ const server = http.createServer((req, res) => {
   // name is only the label people see. House Rule 49 stands: messages
   // have NO edit and NO delete endpoint, here or anywhere.
 
-  // POST /people { deviceId, name } — register (or refresh) who I am, so
-  // other people can find me by name and send to my device.
+  // POST /people { deviceId, name, pic, shape, ring } — register (or
+  // refresh) who I am, so other people can find me by name and send to
+  // my device. pic/shape/ring are my chosen picture, its shape, and my
+  // chosen ringtone id — all saved as mine and carried with me.
   if (req.method === 'POST' && pathname === '/people') {
     readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
       if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
@@ -1169,7 +1182,10 @@ const server = http.createServer((req, res) => {
       // their chosen shape, so both travel with their messages and calls.
       const pic = typeof body.pic === 'string' ? body.pic.slice(0, 512) : '';
       const shape = PERSON_SHAPES.has(body.shape) ? body.shape : 'circle';
-      state.people[deviceId] = { name, pic, shape, ts: new Date().toISOString() };
+      // Their chosen ringtone id from the Sounds screen (validated against
+      // the library the site offers; anything else is stored as no choice).
+      const ring = PERSON_RINGS.has(body.ring) ? body.ring : '';
+      state.people[deviceId] = { name, pic, shape, ring, ts: new Date().toISOString() };
       state.devices[deviceId] = new Date().toISOString();
       state.lastUpdated = new Date().toISOString();
       saveState();
@@ -1183,7 +1199,7 @@ const server = http.createServer((req, res) => {
   // the name is what people pick from.
   if (req.method === 'GET' && pathname === '/people') {
     const people = Object.entries(state.people)
-      .map(([deviceId, p]) => ({ deviceId, name: p.name, pic: p.pic || '', shape: p.shape || 'circle', ts: p.ts }))
+      .map(([deviceId, p]) => ({ deviceId, name: p.name, pic: p.pic || '', shape: p.shape || 'circle', ring: p.ring || '', ts: p.ts }))
       .sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')));
     sendJson(res, 200, { ok: true, people, count: people.length });
     return;
