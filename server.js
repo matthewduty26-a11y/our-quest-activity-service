@@ -25,6 +25,9 @@ const MAX_TEXT_LEN = 2000; // max chars in a post or comment body
 const MAX_POSTS_STORED = 500; // oldest posts roll off beyond this
 const POSTS_RETURNED = 200; // GET /posts returns at most this many, newest first
 const MAX_COMMENTS_STORED = 5000; // total across all threads; oldest roll off
+const MAX_MESSAGES_STORED = 5000; // direct messages, total; oldest roll off
+// The profile shapes the platform already offers (oqDotShape in the site):
+const PERSON_SHAPES = new Set(['circle', 'square', 'star', 'heart', 'diamond', 'triangle']);
 
 // ---------- persistence ----------
 
@@ -37,7 +40,9 @@ function emptyState() {
     friendAdds: 0, // total friend adds/requests accepted, platform-wide (a count only — no names, no graph)
     posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts, edited }
     comments: [], // wall comments, oldest first: { id, postId, deviceId, name, text, ts, edited }
-    pushSubs: [], // web-push subscriptions: { endpoint, keys: { p256dh, auth } }
+    pushSubs: [], // web-push subscriptions: { endpoint, keys: { p256dh, auth }, deviceId?, name? }
+    people: {}, // deviceId -> { name, ts } — who has come through the door (name from the door record)
+    messages: [], // direct messages, oldest first: { id, from, fromName, to, text, ts, deliveredTs }
     lastUpdated: null,
     startedAt: new Date().toISOString(),
   };
@@ -74,7 +79,31 @@ function cleanStoredSub(s) {
   if (!s || typeof s !== 'object') return null;
   if (typeof s.endpoint !== 'string' || !s.endpoint.startsWith('https://')) return null;
   if (!s.keys || typeof s.keys.p256dh !== 'string' || typeof s.keys.auth !== 'string') return null;
-  return { endpoint: s.endpoint, keys: { p256dh: s.keys.p256dh, auth: s.keys.auth } };
+  const out = { endpoint: s.endpoint, keys: { p256dh: s.keys.p256dh, auth: s.keys.auth } };
+  // Optional identity (added 2026-12-11, message transport build): which
+  // person/device this subscription belongs to, so a buzz can be addressed
+  // to ONE person instead of every subscribed phone. Old subscriptions
+  // without identity stay valid — they just remain broadcast-only.
+  if (typeof s.deviceId === 'string' && s.deviceId) out.deviceId = s.deviceId;
+  if (typeof s.name === 'string' && s.name) out.name = s.name;
+  return out;
+}
+
+function cleanStoredMessage(m) {
+  if (!m || typeof m !== 'object') return null;
+  if (typeof m.id !== 'string' || typeof m.from !== 'string' || typeof m.to !== 'string') return null;
+  if (typeof m.text !== 'string') return null;
+  return {
+    id: m.id,
+    from: m.from,
+    fromName: typeof m.fromName === 'string' ? m.fromName : 'Someone',
+    fromPic: typeof m.fromPic === 'string' ? m.fromPic.slice(0, 512) : '',
+    fromShape: PERSON_SHAPES.has(m.fromShape) ? m.fromShape : 'circle',
+    to: m.to,
+    text: m.text,
+    ts: typeof m.ts === 'string' ? m.ts : null,
+    deliveredTs: typeof m.deliveredTs === 'string' ? m.deliveredTs : null,
+  };
 }
 
 function loadState() {
@@ -102,6 +131,21 @@ function loadState() {
       }
       if (Array.isArray(parsed.pushSubs)) {
         state.pushSubs = parsed.pushSubs.map(cleanStoredSub).filter(Boolean).slice(-500);
+      }
+      if (parsed.people && typeof parsed.people === 'object') {
+        for (const [id, p] of Object.entries(parsed.people)) {
+          if (p && typeof p === 'object' && typeof p.name === 'string' && p.name) {
+            state.people[id] = {
+              name: p.name,
+              pic: typeof p.pic === 'string' ? p.pic.slice(0, 512) : '',
+              shape: PERSON_SHAPES.has(p.shape) ? p.shape : 'circle',
+              ts: typeof p.ts === 'string' ? p.ts : null,
+            };
+          }
+        }
+      }
+      if (Array.isArray(parsed.messages)) {
+        state.messages = parsed.messages.map(cleanStoredMessage).filter(Boolean).slice(-MAX_MESSAGES_STORED);
       }
       if (parsed.lastUpdated) state.lastUpdated = parsed.lastUpdated;
       if (parsed.startedAt) state.startedAt = parsed.startedAt;
@@ -379,18 +423,17 @@ function sendPush(sub, payloadText) {
 
 // Buzz every subscribed phone about a call. Dead subscriptions
 // (404/410 from the push service) are dropped from the list.
-async function pushBuzzAll(name) {
-  const payload = JSON.stringify({
-    title: 'Our Quest — incoming call',
-    body: name + ' is calling you on Our Quest. Open Our Quest to answer.',
-  });
-  const results = await Promise.all(state.pushSubs.map((s) => sendPush(s, payload)));
+// Send one payload to a specific list of subscriptions, pruning dead
+// ones (404/410) from state. Returns how many were accepted.
+async function pushToSubs(list, payloadText) {
+  const results = await Promise.all(list.map((s) => sendPush(s, payloadText)));
   let sent = 0;
   let changed = false;
   results.forEach((r, i) => {
     if (r.ok) sent += 1;
     if (r.status === 404 || r.status === 410) {
-      state.pushSubs[i] = null;
+      const ix = state.pushSubs.indexOf(list[i]);
+      if (ix >= 0) state.pushSubs[ix] = null;
       changed = true;
     }
   });
@@ -399,6 +442,36 @@ async function pushBuzzAll(name) {
     saveState();
   }
   return sent;
+}
+
+function callPayloadText(name, pic, shape) {
+  return JSON.stringify({
+    type: 'call',
+    name: name,
+    kind: 'voice',
+    pic: typeof pic === 'string' ? pic.slice(0, 512) : '',
+    shape: PERSON_SHAPES.has(shape) ? shape : 'circle',
+    title: 'Our Quest — incoming call',
+    body: name + ' is calling you on Our Quest. Open Our Quest to answer.',
+  });
+}
+
+// Buzz ONLY the subscribed phones that belong to one person (deviceId).
+// Subscriptions with no identity recorded are NOT buzzed by a targeted
+// send — a message or call for one person must not land on everybody.
+async function pushBuzzTo(deviceId, payloadText) {
+  const mine = state.pushSubs.filter((s) => s.deviceId && s.deviceId === deviceId);
+  if (!mine.length) return 0;
+  return pushToSubs(mine, payloadText);
+}
+
+async function pushBuzzAll(name, pic, shape) {
+  // The payload shape is the contract with assets/oq-sw.js on the site:
+  // type:'call' + name is what makes the phone render the real call
+  // notification ("<name> is calling…", Answer/Decline buttons, tap lands
+  // on the call screen via the #oqcall= deep link). Title/body stay as the
+  // plain-words fallback for anything that ignores the type.
+  return pushToSubs(state.pushSubs.slice(), callPayloadText(name, pic, shape));
 }
 
 // ---------- live ring channel (Server-Sent Events) ----------
@@ -523,6 +596,8 @@ const server = http.createServer((req, res) => {
       deviceCount: Object.keys(state.devices).length,
       visitorCount: Object.keys(state.visitors).length,
       friendAdds: state.friendAdds,
+      peopleCount: Object.keys(state.people).length,
+      messageCount: state.messages.length,
       countLabels: {
         visitorCount: 'everyone who came in (entered through the front door, lookers included)',
         deviceCount: 'devices that did something (heart, post, ping, presence, friend add)',
@@ -971,6 +1046,29 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // POST /push/decline { name } — the service worker's Decline button posts
+  // here. Broadcast a ring-end down every open page's stream so a page that
+  // is showing the ring stops. (No deviceId: a decline comes from a phone
+  // whose page may be closed; the name is all the worker has.)
+  if (req.method === 'POST' && pathname === '/push/decline') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err || 'bad body' });
+        return;
+      }
+      const name = cleanField(body && body.name) || 'Someone';
+      let delivered = 0;
+      for (const set of sseClients.values()) {
+        for (const res of set) {
+          sseSend(res, 'ring-end', { name, ts: new Date().toISOString() });
+          delivered += 1;
+        }
+      }
+      sendJson(res, 200, { ok: true, delivered });
+    });
+    return;
+  }
+
   // ---------- live ring channel endpoints ----------
 
   if (req.method === 'GET' && pathname === '/events') {
@@ -1023,18 +1121,158 @@ const server = http.createServer((req, res) => {
       const name = cleanField(body.name) || 'Someone';
       const to = cleanField(body.to);
       const event = pathname === '/ring' ? 'ring' : 'ring-end';
-      const payload = { from: deviceId, name, ts: new Date().toISOString() };
+      const caller = state.people[deviceId] || {};
+      const fromPic = (typeof body.pic === 'string' ? body.pic.slice(0, 512) : '') || caller.pic || '';
+      const fromShape = PERSON_SHAPES.has(body.shape) ? body.shape : (caller.shape || 'circle');
+      const payload = { from: deviceId, name, pic: fromPic, shape: fromShape, ts: new Date().toISOString() };
       const delivered = to
         ? sseDeliver(to, event, payload)
         : sseBroadcastOthers(deviceId, event, payload);
       if (pathname === '/ring') {
         // The buzz: also wake subscribed phones whose page is closed.
-        pushBuzzAll(name)
+        // Targeted when the caller named who they are calling ("to"):
+        // only THAT person's subscribed phones buzz. With no "to" the
+        // town broadcast stands (legacy callers).
+        const buzz = to ? pushBuzzTo(to, callPayloadText(name, fromPic, fromShape)) : pushBuzzAll(name, fromPic, fromShape);
+        buzz
           .then((buzzed) => sendJson(res, 200, { ok: true, delivered, buzzed }))
           .catch(() => sendJson(res, 200, { ok: true, delivered, buzzed: 0 }));
       } else {
         sendJson(res, 200, { ok: true, delivered });
       }
+    });
+    return;
+  }
+
+  // ---------- people & direct messages (message transport, 2026-12-11) ----------
+  // The person-to-person road Matthew ordered: a message travels through
+  // this server to ONE specific person and buzzes THAT person's phone.
+  // Identity is the door identity — the deviceId the site already keeps
+  // plus the name the visitor gave at the front door. No accounts, no
+  // passwords. Honest limit, stated plainly: names are NOT unique (two
+  // people can both be "Sam"), so delivery is keyed by deviceId and the
+  // name is only the label people see. House Rule 49 stands: messages
+  // have NO edit and NO delete endpoint, here or anywhere.
+
+  // POST /people { deviceId, name } — register (or refresh) who I am, so
+  // other people can find me by name and send to my device.
+  if (req.method === 'POST' && pathname === '/people') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const name = cleanField(body.name);
+      if (!name) { sendJson(res, 400, { ok: false, error: 'name is required (string, max 128 chars)' }); return; }
+      // The person's chosen profile picture (a reference — an https URL
+      // or site picture path the site already has; no upload system) and
+      // their chosen shape, so both travel with their messages and calls.
+      const pic = typeof body.pic === 'string' ? body.pic.slice(0, 512) : '';
+      const shape = PERSON_SHAPES.has(body.shape) ? body.shape : 'circle';
+      state.people[deviceId] = { name, pic, shape, ts: new Date().toISOString() };
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, { ok: true, deviceId, name, peopleCount: Object.keys(state.people).length });
+    });
+    return;
+  }
+
+  // GET /people — everyone who has registered, newest door visit first.
+  // Carries deviceId + name only: the deviceId is the delivery address,
+  // the name is what people pick from.
+  if (req.method === 'GET' && pathname === '/people') {
+    const people = Object.entries(state.people)
+      .map(([deviceId, p]) => ({ deviceId, name: p.name, pic: p.pic || '', shape: p.shape || 'circle', ts: p.ts }))
+      .sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')));
+    sendJson(res, 200, { ok: true, people, count: people.length });
+    return;
+  }
+
+  // POST /message { deviceId, name, to, text } — send a direct message to
+  // ONE person ("to" is their deviceId). The message is stored, pushed
+  // down their open page's stream if they have one, and buzzed to their
+  // subscribed phones ONLY. Answers with the stored message; the sender's
+  // "Delivered" is honest — it is shown only after this acceptance.
+  if (req.method === 'POST' && pathname === '/message') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const to = cleanField(body.to);
+      if (!to) { sendJson(res, 400, { ok: false, error: 'to is required (the recipient deviceId, max 128 chars)' }); return; }
+      if (to === deviceId) { sendJson(res, 400, { ok: false, error: 'you cannot message yourself' }); return; }
+      const text = cleanText(body.text);
+      if (!text) { sendJson(res, 400, { ok: false, error: 'text is required (non-empty string, max ' + MAX_TEXT_LEN + ' chars)' }); return; }
+      const fromName = cleanField(body.name) || (state.people[deviceId] && state.people[deviceId].name) || 'Someone';
+      const me = state.people[deviceId] || {};
+      const msg = {
+        id: makeId('m_'),
+        from: deviceId,
+        fromName,
+        fromPic: typeof me.pic === 'string' ? me.pic : '',
+        fromShape: PERSON_SHAPES.has(me.shape) ? me.shape : 'circle',
+        to,
+        text,
+        ts: cleanTs(body.ts) || new Date().toISOString(),
+        deliveredTs: null, // set by POST /message/delivered when the recipient's device picks it up
+      };
+      state.messages.push(msg);
+      while (state.messages.length > MAX_MESSAGES_STORED) state.messages.shift();
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      // Live delivery to an open page, then the buzz to closed phones —
+      // both addressed to the recipient only.
+      const live = sseDeliver(to, 'message', { message: msg });
+      const payload = JSON.stringify({
+        type: 'message',
+        name: fromName,
+        pic: msg.fromPic,
+        shape: msg.fromShape,
+        title: 'Our Quest — new message from ' + fromName,
+        body: text.length > 120 ? text.slice(0, 117) + '...' : text,
+      });
+      pushBuzzTo(to, payload)
+        .then((buzzed) => sendJson(res, 200, { ok: true, message: msg, live, buzzed }))
+        .catch(() => sendJson(res, 200, { ok: true, message: msg, live, buzzed: 0 }));
+    });
+    return;
+  }
+
+  // GET /messages?deviceId=X — my messages: everything I sent and
+  // everything sent to me, oldest first. Nobody else's messages are in
+  // the answer — the deviceId is the key, both ways.
+  if (req.method === 'GET' && pathname === '/messages') {
+    const deviceId = cleanField(url.searchParams.get('deviceId'));
+    if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+    const messages = state.messages.filter((m) => m.from === deviceId || m.to === deviceId);
+    sendJson(res, 200, { ok: true, messages, count: messages.length });
+    return;
+  }
+
+  // POST /message/delivered { deviceId, ids: [...] } — the recipient's
+  // device picked these messages up (inbox fetch). Marks deliveredTs on
+  // messages addressed TO that device only; a device cannot mark other
+  // people's mail, and cannot mark its own sent mail as delivered-to-self.
+  if (req.method === 'POST' && pathname === '/message/delivered') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const ids = Array.isArray(body.ids) ? body.ids.filter((x) => typeof x === 'string').slice(0, 500) : [];
+      const now = new Date().toISOString();
+      let marked = 0;
+      for (const m of state.messages) {
+        if (m.to === deviceId && !m.deliveredTs && ids.includes(m.id)) {
+          m.deliveredTs = now;
+          marked += 1;
+        }
+      }
+      if (marked) { state.lastUpdated = now; saveState(); }
+      sendJson(res, 200, { ok: true, marked });
     });
     return;
   }
