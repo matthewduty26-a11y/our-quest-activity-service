@@ -49,6 +49,15 @@ function emptyState() {
     pushSubs: [], // web-push subscriptions: { endpoint, keys: { p256dh, auth }, deviceId?, name? }
     people: {}, // deviceId -> { name, ts } — who has come through the door (name from the door record)
     messages: [], // direct messages, oldest first: { id, from, fromName, to, text, ts, deliveredTs }
+    friendReqs: [], // pending friend requests: { id, from, to, note, ts } — declined/withdrawn ones are REMOVED (silent decline)
+    reqOutcomes: {}, // deviceId -> last 20 request outcomes [{ ts, outcome }] — only for the slow-down rule, never shown to anyone
+    reqDaily: {}, // deviceId -> { day, count } — outgoing requests sent today, for the daily limit
+    friends: {}, // deviceId -> [deviceId] — friendships, always stored both ways
+    follows: {}, // deviceId -> [deviceId] — one-way following (the person's own "watching" list)
+    blocks: {}, // deviceId -> [deviceId] — people this person has blocked
+    friendSettings: {}, // deviceId -> { findByEmail, suggestMe, whoCanAdd }
+    dismissals: {}, // deviceId -> [deviceId] — suggestions this person has permanently dismissed
+    roomMates: {}, // deviceId -> { otherId: { rooms: [names], lastRoom, lastTs } } — who shared a room with whom (presence-derived)
     lastUpdated: null,
     startedAt: new Date().toISOString(),
   };
@@ -146,6 +155,8 @@ function loadState() {
               pic: typeof p.pic === 'string' ? p.pic.slice(0, 512) : '',
               shape: PERSON_SHAPES.has(p.shape) ? p.shape : 'circle',
               ring: PERSON_RINGS.has(p.ring) ? p.ring : '',
+              email: typeof p.email === 'string' ? p.email.slice(0, 128) : '',
+              inviterName: typeof p.inviterName === 'string' ? p.inviterName.slice(0, 128) : '',
               ts: typeof p.ts === 'string' ? p.ts : null,
             };
           }
@@ -153,6 +164,71 @@ function loadState() {
       }
       if (Array.isArray(parsed.messages)) {
         state.messages = parsed.messages.map(cleanStoredMessage).filter(Boolean).slice(-MAX_MESSAGES_STORED);
+      }
+      if (Array.isArray(parsed.friendReqs)) {
+        state.friendReqs = parsed.friendReqs
+          .filter((r) => r && typeof r.id === 'string' && typeof r.from === 'string' && typeof r.to === 'string')
+          .map((r) => ({
+            id: r.id,
+            from: r.from,
+            to: r.to,
+            note: typeof r.note === 'string' ? r.note.slice(0, 200) : '',
+            ts: typeof r.ts === 'string' ? r.ts : null,
+          }))
+          .slice(-1000);
+      }
+      for (const key of ['friends', 'follows', 'blocks', 'dismissals']) {
+        if (parsed[key] && typeof parsed[key] === 'object') {
+          const clean = {};
+          for (const [id, list] of Object.entries(parsed[key])) {
+            if (Array.isArray(list)) clean[id] = list.filter((x) => typeof x === 'string').slice(0, 500);
+          }
+          state[key] = clean;
+        }
+      }
+      if (parsed.friendSettings && typeof parsed.friendSettings === 'object') {
+        for (const [id, s] of Object.entries(parsed.friendSettings)) {
+          if (s && typeof s === 'object') {
+            state.friendSettings[id] = {
+              findByEmail: s.findByEmail === true,
+              suggestMe: s.suggestMe !== false,
+              whoCanAdd: ['everybody', 'roommates', 'nobody'].includes(s.whoCanAdd) ? s.whoCanAdd : 'everybody',
+            };
+          }
+        }
+      }
+      if (parsed.reqOutcomes && typeof parsed.reqOutcomes === 'object') {
+        for (const [id, list] of Object.entries(parsed.reqOutcomes)) {
+          if (Array.isArray(list)) {
+            state.reqOutcomes[id] = list
+              .filter((o) => o && typeof o.ts === 'string' && ['accepted', 'declined', 'withdrawn'].includes(o.outcome))
+              .map((o) => ({ ts: o.ts, outcome: o.outcome }))
+              .slice(-20);
+          }
+        }
+      }
+      if (parsed.reqDaily && typeof parsed.reqDaily === 'object') {
+        for (const [id, rec] of Object.entries(parsed.reqDaily)) {
+          if (rec && typeof rec.day === 'string' && Number.isFinite(rec.count)) {
+            state.reqDaily[id] = { day: rec.day, count: Math.max(0, Math.floor(rec.count)) };
+          }
+        }
+      }
+      if (parsed.roomMates && typeof parsed.roomMates === 'object') {
+        for (const [id, mates] of Object.entries(parsed.roomMates)) {
+          if (!mates || typeof mates !== 'object') continue;
+          const clean = {};
+          for (const [otherId, m] of Object.entries(mates)) {
+            if (m && typeof m === 'object' && Array.isArray(m.rooms)) {
+              clean[otherId] = {
+                rooms: m.rooms.filter((x) => typeof x === 'string').slice(0, 10),
+                lastRoom: typeof m.lastRoom === 'string' ? m.lastRoom : '',
+                lastTs: typeof m.lastTs === 'string' ? m.lastTs : null,
+              };
+            }
+          }
+          state.roomMates[id] = clean;
+        }
       }
       if (parsed.lastUpdated) state.lastUpdated = parsed.lastUpdated;
       if (parsed.startedAt) state.startedAt = parsed.startedAt;
@@ -569,6 +645,167 @@ function roomsNow() {
     total += 1;
   }
   return { roomsNow: counts, inRoomsNow: total };
+}
+
+// ---------- friend finding (2026-12-11, Matthew's build order) ----------
+// The find-friends / friend-request system. It lives on the same honest
+// rules as the rest of this server: identity is the door identity
+// (deviceId + the name given at the front door), names are NOT unique,
+// and everything here is keyed by deviceId. Declining a request is
+// SILENT by design — the sender is never told, here or anywhere.
+
+const FRIEND_DAILY_LIMIT = 20; // outgoing requests per person per day
+const FRIEND_SLOW_STREAK = 10; // last N requests all declined/withdrawn = slowed
+
+function personInfo(deviceId) {
+  const p = state.people[deviceId];
+  if (!p) return null;
+  return { deviceId, name: p.name, pic: p.pic || '', shape: p.shape || 'circle', ts: p.ts || null };
+}
+
+function settingsFor(deviceId) {
+  const s = state.friendSettings[deviceId] || {};
+  return {
+    findByEmail: s.findByEmail === true, // off until the person turns it on
+    suggestMe: s.suggestMe !== false, // on unless the person turns it off
+    whoCanAdd: ['everybody', 'roommates', 'nobody'].includes(s.whoCanAdd) ? s.whoCanAdd : 'everybody',
+  };
+}
+
+function listHas(map, a, b) {
+  return Array.isArray(map[a]) && map[a].includes(b);
+}
+function addToList(map, a, b) {
+  if (!Array.isArray(map[a])) map[a] = [];
+  if (!map[a].includes(b)) map[a].push(b);
+}
+function removeFromList(map, a, b) {
+  if (Array.isArray(map[a])) map[a] = map[a].filter((x) => x !== b);
+}
+function blockedEitherWay(a, b) {
+  return listHas(state.blocks, a, b) || listHas(state.blocks, b, a);
+}
+function areFriends(a, b) {
+  return listHas(state.friends, a, b);
+}
+
+// Room-mates: presence heartbeats pair up the devices that are in the
+// same room at the same time. Only the room NAMES and when it last
+// happened are kept — enough for an honest "you were in the Main Wall
+// together", never a whereabouts history.
+function linkRoomMates(a, b, room, nowIso) {
+  if (!state.roomMates[a]) state.roomMates[a] = {};
+  let m = state.roomMates[a][b];
+  if (!m) m = state.roomMates[a][b] = { rooms: [], lastRoom: room, lastTs: nowIso };
+  if (!m.rooms.includes(room)) {
+    m.rooms.push(room);
+    if (m.rooms.length > 10) m.rooms.shift();
+  }
+  m.lastRoom = room;
+  m.lastTs = nowIso;
+  const keys = Object.keys(state.roomMates[a]);
+  if (keys.length > 100) {
+    keys.sort((x, y) => String(state.roomMates[a][x].lastTs).localeCompare(String(state.roomMates[a][y].lastTs)));
+    for (const k of keys.slice(0, keys.length - 100)) delete state.roomMates[a][k];
+  }
+}
+
+function noteRoomMates(deviceId, room) {
+  const nowIso = new Date().toISOString();
+  for (const [otherId, p] of presence) {
+    if (otherId === deviceId || p.room !== room) continue;
+    linkRoomMates(deviceId, otherId, room, nowIso);
+    linkRoomMates(otherId, deviceId, room, nowIso);
+  }
+}
+
+function sharedRoomsBetween(a, b) {
+  const m = (state.roomMates[a] || {})[b];
+  if (!m || !Array.isArray(m.rooms) || !m.rooms.length) return null;
+  return m;
+}
+
+function mutualFriendIds(a, b) {
+  const theirs = new Set(state.friends[b] || []);
+  return (state.friends[a] || []).filter((id) => theirs.has(id));
+}
+
+// The plain-words reason two people are being connected, built ONLY from
+// data this server really holds: rooms shared, friends in common, an
+// invite, or simply being new. No reason is ever invented.
+function reasonBetween(me, other) {
+  const shared = sharedRoomsBetween(me, other);
+  const mutuals = mutualFriendIds(me, other);
+  let reason = '';
+  if (shared) {
+    reason = shared.rooms.length > 1
+      ? 'You were in ' + shared.rooms.length + ' rooms together'
+      : 'You were in the ' + shared.lastRoom + ' together';
+  }
+  if (mutuals.length) {
+    const firstName = (state.people[mutuals[0]] || {}).name || 'a friend';
+    const mText = mutuals.length === 1 ? 'Friends with ' + firstName : mutuals.length + ' friends in common';
+    reason = reason ? reason + ' · ' + mText : mText;
+  }
+  return reason;
+}
+
+function recordOutcome(deviceId, outcome) {
+  if (!Array.isArray(state.reqOutcomes[deviceId])) state.reqOutcomes[deviceId] = [];
+  state.reqOutcomes[deviceId].push({ ts: new Date().toISOString(), outcome });
+  if (state.reqOutcomes[deviceId].length > 20) {
+    state.reqOutcomes[deviceId] = state.reqOutcomes[deviceId].slice(-20);
+  }
+}
+
+// Slowed down: the sender's last 10 requests ALL ended declined or
+// withdrawn, and the most recent one was within the last day.
+function senderSlowed(deviceId) {
+  const out = state.reqOutcomes[deviceId] || [];
+  if (out.length < FRIEND_SLOW_STREAK) return false;
+  const lastN = out.slice(-FRIEND_SLOW_STREAK);
+  if (!lastN.every((o) => o.outcome === 'declined' || o.outcome === 'withdrawn')) return false;
+  const lastTs = Date.parse(lastN[lastN.length - 1].ts);
+  return Number.isFinite(lastTs) && Date.now() - lastTs < 24 * 60 * 60 * 1000;
+}
+
+function sentToday(deviceId) {
+  const day = new Date().toISOString().slice(0, 10);
+  const rec = state.reqDaily[deviceId];
+  return rec && rec.day === day ? rec.count : 0;
+}
+function bumpSentToday(deviceId) {
+  const day = new Date().toISOString().slice(0, 10);
+  const rec = state.reqDaily[deviceId];
+  if (rec && rec.day === day) rec.count += 1;
+  else state.reqDaily[deviceId] = { day, count: 1 };
+}
+
+function pendingBetween(a, b) {
+  return state.friendReqs.find(
+    (r) => (r.from === a && r.to === b) || (r.from === b && r.to === a)
+  );
+}
+
+function relationBetween(me, other) {
+  if (areFriends(me, other)) return 'friend';
+  const pending = pendingBetween(me, other);
+  if (pending) return pending.from === me ? 'requestedOut' : 'requestedIn';
+  if (listHas(state.follows, me, other)) return 'following';
+  return 'none';
+}
+
+// Resolve a name to a person ONLY when exactly one registered person
+// carries it — names are not unique, and a shared name must never be
+// guessed at (the invite links carry a name, so this is where an invite
+// becomes a person, or honestly doesn't).
+function uniquePersonByName(name) {
+  if (!name) return null;
+  const want = String(name).trim().toLowerCase();
+  const matches = Object.keys(state.people).filter(
+    (id) => (state.people[id].name || '').trim().toLowerCase() === want
+  );
+  return matches.length === 1 ? matches[0] : null;
 }
 
 // ---------- server ----------
@@ -1184,8 +1421,26 @@ const server = http.createServer((req, res) => {
       const shape = PERSON_SHAPES.has(body.shape) ? body.shape : 'circle';
       // Their chosen ringtone id from the Sounds screen (validated against
       // the library the site offers; anything else is stored as no choice).
-      const ring = PERSON_RINGS.has(body.ring) ? body.ring : '';
-      state.people[deviceId] = { name, pic, shape, ring, ts: new Date().toISOString() };
+      // A field a caller does not mention keeps its stored value, so the
+      // friend-finding registration below (which sends only email /
+      // inviter) can never wipe a picture, shape or ring, and the message
+      // sync (which sends no email / inviter) can never wipe those.
+      const prev = state.people[deviceId] || {};
+      const ring = PERSON_RINGS.has(body.ring)
+        ? body.ring
+        : body.ring === undefined
+          ? prev.ring || ''
+          : '';
+      const mergedPic = typeof body.pic === 'string' ? pic : prev.pic || '';
+      const mergedShape = PERSON_SHAPES.has(body.shape) ? shape : prev.shape || 'circle';
+      // Optional door facts (friend finding, 2026-12-11): the email the
+      // visitor came in with, and the name of whoever invited them. The
+      // email is stored ONLY so the person can be found by it when they
+      // switch that on — it is never returned in any people list.
+      const emailRaw = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const email = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(emailRaw) ? emailRaw.slice(0, 128) : prev.email || '';
+      const inviterName = cleanField(body.inviter) || prev.inviterName || '';
+      state.people[deviceId] = { name, pic: mergedPic, shape: mergedShape, ring, email, inviterName, ts: new Date().toISOString() };
       state.devices[deviceId] = new Date().toISOString();
       state.lastUpdated = new Date().toISOString();
       saveState();
@@ -1374,6 +1629,7 @@ const server = http.createServer((req, res) => {
       }
       const room = cleanField(body.room); // null when empty/missing = check-out
       presenceBeat(deviceId, room);
+      if (room) noteRoomMates(deviceId, room); // friend finding: remember who shared this room
       // A heartbeat is real activity (added 2026-12-09, counter fix):
       // count the device among the known devices and let the server's
       // last-activity time move. Before this, presence was memory-only,
@@ -1394,6 +1650,415 @@ const server = http.createServer((req, res) => {
   if (req.method === 'GET' && pathname === '/presence') {
     const now = roomsNow();
     sendJson(res, 200, { ok: true, roomsNow: now.roomsNow, inRoomsNow: now.inRoomsNow });
+    return;
+  }
+
+  // ---------- friend finding endpoints (2026-12-11) ----------
+  // All POST with a JSON body carrying the caller's deviceId, matching
+  // the house pattern. Search is by name (names are public here) or by
+  // exact email — email search answers ONLY for people who switched
+  // "find me by my email" on, and an email is never shown to anyone.
+
+  if (req.method === 'POST' && pathname === '/friends/search') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const found = [];
+      if (email) {
+        for (const [id, p] of Object.entries(state.people)) {
+          if (id === deviceId) continue;
+          if (!p.email || p.email !== email) continue;
+          if (!settingsFor(id).findByEmail) continue;
+          if (blockedEitherWay(deviceId, id)) continue;
+          found.push(id);
+        }
+      } else {
+        const q = cleanField(body.q);
+        if (!q) { sendJson(res, 400, { ok: false, error: 'q (a name to look for) is required' }); return; }
+        const needle = q.toLowerCase();
+        for (const [id, p] of Object.entries(state.people)) {
+          if (id === deviceId) continue;
+          if (!(p.name || '').toLowerCase().includes(needle)) continue;
+          if (blockedEitherWay(deviceId, id)) continue;
+          found.push(id);
+        }
+        found.sort((a, b) => String(state.people[a].name).localeCompare(String(state.people[b].name)));
+      }
+      const people = found.slice(0, 20).map((id) => {
+        const info = personInfo(id);
+        info.relation = relationBetween(deviceId, id);
+        return info;
+      });
+      sendJson(res, 200, { ok: true, people, count: people.length });
+    });
+    return;
+  }
+
+  // POST /friends/request { deviceId, to, note? } — ask someone to be
+  // your friend. The target's own settings rule here: who-can-add is
+  // enforced on THIS server, not just hidden in a page.
+  if (req.method === 'POST' && pathname === '/friends/request') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const to = cleanField(body.to);
+      if (!to) { sendJson(res, 400, { ok: false, error: 'to is required (the person deviceId, max 128 chars)' }); return; }
+      if (to === deviceId) { sendJson(res, 400, { ok: false, error: "You can't send a friend request to yourself." }); return; }
+      if (!state.people[deviceId]) { sendJson(res, 400, { ok: false, error: 'Come through the front door first, so people know your name.' }); return; }
+      const target = personInfo(to);
+      if (!target) { sendJson(res, 404, { ok: false, error: "That person isn't on Our Quest yet." }); return; }
+      if (blockedEitherWay(deviceId, to)) { sendJson(res, 403, { ok: false, error: "You can't add this person." }); return; }
+      if (areFriends(deviceId, to)) { sendJson(res, 400, { ok: false, error: 'You are already friends with ' + target.name + '.' }); return; }
+      if (pendingBetween(deviceId, to)) { sendJson(res, 400, { ok: false, error: 'A friend request between you two is already waiting. Check your requests.' }); return; }
+      const targetSettings = settingsFor(to);
+      if (targetSettings.whoCanAdd === 'nobody') {
+        sendJson(res, 403, { ok: false, error: target.name + " isn't taking friend requests right now." });
+        return;
+      }
+      if (targetSettings.whoCanAdd === 'roommates' && !sharedRoomsBetween(deviceId, to)) {
+        sendJson(res, 403, { ok: false, error: target.name + " only takes friend requests from people they've been in a room with." });
+        return;
+      }
+      if (senderSlowed(deviceId)) {
+        sendJson(res, 429, { ok: false, error: "Too many of your friend requests didn't land, so requests are paused for a day. Try again tomorrow." });
+        return;
+      }
+      if (sentToday(deviceId) >= FRIEND_DAILY_LIMIT) {
+        sendJson(res, 429, { ok: false, error: "You've sent " + FRIEND_DAILY_LIMIT + ' friend requests today — that is the daily limit. Try again tomorrow.' });
+        return;
+      }
+      const note = typeof body.note === 'string' ? body.note.trim().slice(0, 200) : '';
+      const request = { id: makeId('fr_'), from: deviceId, to, note, ts: new Date().toISOString() };
+      state.friendReqs.push(request);
+      if (state.friendReqs.length > 1000) state.friendReqs = state.friendReqs.slice(-1000);
+      bumpSentToday(deviceId);
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sseDeliver(to, 'friend-request', { from: personInfo(deviceId), note, ts: request.ts });
+      sendJson(res, 200, { ok: true, request: { id: request.id, to: target, note, ts: request.ts } });
+    });
+    return;
+  }
+
+  // POST /friends/inbox { deviceId } — requests waiting for ME, split
+  // honestly: people I have a real connection with (a room shared, a
+  // friend in common) apart from brand-new people I have no link to yet.
+  if (req.method === 'POST' && pathname === '/friends/inbox') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const connected = [];
+      const newPeople = [];
+      const mine = state.friendReqs
+        .filter((r) => r.to === deviceId)
+        .sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+      for (const r of mine) {
+        const from = personInfo(r.from);
+        if (!from) continue;
+        const reason = reasonBetween(deviceId, r.from);
+        const item = { id: r.id, from, note: r.note || '', ts: r.ts, reason, connected: !!reason };
+        if (reason) connected.push(item);
+        else newPeople.push(item);
+      }
+      sendJson(res, 200, { ok: true, connected, newPeople, count: connected.length + newPeople.length });
+    });
+    return;
+  }
+
+  // POST /friends/outgoing { deviceId } — requests I sent that are still
+  // waiting. A request that was quietly declined simply isn't here any
+  // more — the sender is never shown a "no" (silent decline).
+  if (req.method === 'POST' && pathname === '/friends/outgoing') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const requests = state.friendReqs
+        .filter((r) => r.from === deviceId)
+        .sort((a, b) => String(b.ts).localeCompare(String(a.ts)))
+        .map((r) => ({ id: r.id, to: personInfo(r.to), note: r.note || '', ts: r.ts }))
+        .filter((r) => r.to);
+      sendJson(res, 200, { ok: true, requests, count: requests.length });
+    });
+    return;
+  }
+
+  // POST /friends/respond { deviceId, id, action: "accept"|"decline" }
+  // Accept: the two become friends both ways and the platform friend-add
+  // count goes up by one (the same counter the stat board reads).
+  // Decline: the request is gone and the sender is told NOTHING.
+  if (req.method === 'POST' && pathname === '/friends/respond') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const id = cleanField(body.id);
+      if (!id) { sendJson(res, 400, { ok: false, error: 'id is required (the request id)' }); return; }
+      const action = cleanField(body.action);
+      if (action !== 'accept' && action !== 'decline') {
+        sendJson(res, 400, { ok: false, error: 'action must be "accept" or "decline"' });
+        return;
+      }
+      const ix = state.friendReqs.findIndex((r) => r.id === id);
+      if (ix < 0 || state.friendReqs[ix].to !== deviceId) {
+        sendJson(res, 404, { ok: false, error: 'That request is not waiting for you.' });
+        return;
+      }
+      const request = state.friendReqs[ix];
+      state.friendReqs.splice(ix, 1);
+      if (action === 'accept') {
+        addToList(state.friends, deviceId, request.from);
+        addToList(state.friends, request.from, deviceId);
+        state.friendAdds += 1; // the platform total the stat board reads
+        recordOutcome(request.from, 'accepted');
+        state.devices[deviceId] = new Date().toISOString();
+        state.lastUpdated = new Date().toISOString();
+        saveState();
+        sseDeliver(request.from, 'friend-accepted', { by: personInfo(deviceId), ts: new Date().toISOString() });
+        sendJson(res, 200, { ok: true, accepted: true, friend: personInfo(request.from), friendAdds: state.friendAdds });
+      } else {
+        recordOutcome(request.from, 'declined');
+        saveState();
+        // Silent on purpose: no event, no message, no state the sender
+        // can read. The request simply stops existing.
+        sendJson(res, 200, { ok: true, accepted: false });
+      }
+    });
+    return;
+  }
+
+  // POST /friends/withdraw { deviceId, id } — take back a request I sent.
+  if (req.method === 'POST' && pathname === '/friends/withdraw') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const id = cleanField(body.id);
+      if (!id) { sendJson(res, 400, { ok: false, error: 'id is required (the request id)' }); return; }
+      const ix = state.friendReqs.findIndex((r) => r.id === id);
+      if (ix < 0 || state.friendReqs[ix].from !== deviceId) {
+        sendJson(res, 404, { ok: false, error: 'That request is not one you sent.' });
+        return;
+      }
+      state.friendReqs.splice(ix, 1);
+      recordOutcome(deviceId, 'withdrawn');
+      saveState();
+      sendJson(res, 200, { ok: true });
+    });
+    return;
+  }
+
+  // POST /friends/list { deviceId } — my friends, the people I follow
+  // (my "watching" list), and the people I have blocked.
+  if (req.method === 'POST' && pathname === '/friends/list') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const infos = (list) => (Array.isArray(list) ? list : []).map(personInfo).filter(Boolean);
+      sendJson(res, 200, {
+        ok: true,
+        friends: infos(state.friends[deviceId]),
+        following: infos(state.follows[deviceId]),
+        blocked: infos(state.blocks[deviceId]),
+      });
+    });
+    return;
+  }
+
+  // POST /friends/remove { deviceId, friendId } — take someone off my
+  // friends. Quiet and two-way; it is not a block (they can be found
+  // and asked again).
+  if (req.method === 'POST' && pathname === '/friends/remove') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const friendId = cleanField(body.friendId);
+      if (!friendId) { sendJson(res, 400, { ok: false, error: 'friendId is required' }); return; }
+      removeFromList(state.friends, deviceId, friendId);
+      removeFromList(state.friends, friendId, deviceId);
+      saveState();
+      sendJson(res, 200, { ok: true });
+    });
+    return;
+  }
+
+  // POST /friends/follow and /friends/unfollow { deviceId, to } — the
+  // pressure-free channel for people you don't know yet: one-way, no
+  // approval needed, kept as your own "watching" list on the server.
+  if (req.method === 'POST' && (pathname === '/friends/follow' || pathname === '/friends/unfollow')) {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const to = cleanField(body.to);
+      if (!to) { sendJson(res, 400, { ok: false, error: 'to is required (the person deviceId)' }); return; }
+      if (pathname === '/friends/follow') {
+        if (to === deviceId) { sendJson(res, 400, { ok: false, error: "You can't follow yourself." }); return; }
+        if (!state.people[to]) { sendJson(res, 404, { ok: false, error: "That person isn't on Our Quest yet." }); return; }
+        if (blockedEitherWay(deviceId, to)) { sendJson(res, 403, { ok: false, error: "You can't follow this person." }); return; }
+        addToList(state.follows, deviceId, to);
+      } else {
+        removeFromList(state.follows, deviceId, to);
+      }
+      saveState();
+      sendJson(res, 200, { ok: true, following: listHas(state.follows, deviceId, to) });
+    });
+    return;
+  }
+
+  // POST /friends/block { deviceId, target } — the full stop: the
+  // friendship ends both ways, follows end both ways, waiting requests
+  // between the two are cleared, and neither can find or be suggested
+  // to the other. /friends/unblock lifts my side of it.
+  if (req.method === 'POST' && (pathname === '/friends/block' || pathname === '/friends/unblock')) {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const target = cleanField(body.target);
+      if (!target) { sendJson(res, 400, { ok: false, error: 'target is required (the person deviceId)' }); return; }
+      if (pathname === '/friends/block') {
+        if (target === deviceId) { sendJson(res, 400, { ok: false, error: "You can't block yourself." }); return; }
+        addToList(state.blocks, deviceId, target);
+        removeFromList(state.friends, deviceId, target);
+        removeFromList(state.friends, target, deviceId);
+        removeFromList(state.follows, deviceId, target);
+        removeFromList(state.follows, target, deviceId);
+        state.friendReqs = state.friendReqs.filter(
+          (r) => !((r.from === deviceId && r.to === target) || (r.from === target && r.to === deviceId))
+        );
+      } else {
+        removeFromList(state.blocks, deviceId, target);
+      }
+      saveState();
+      sendJson(res, 200, { ok: true, blocked: listHas(state.blocks, deviceId, target) });
+    });
+    return;
+  }
+
+  // POST /friends/dismiss { deviceId, target } — "stop suggesting this
+  // person to me", remembered on the server so it sticks on every
+  // phone and visit, not just this one.
+  if (req.method === 'POST' && pathname === '/friends/dismiss') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const target = cleanField(body.target);
+      if (!target) { sendJson(res, 400, { ok: false, error: 'target is required (the person deviceId)' }); return; }
+      addToList(state.dismissals, deviceId, target);
+      saveState();
+      sendJson(res, 200, { ok: true });
+    });
+    return;
+  }
+
+  // POST /friends/suggestions { deviceId } — people I might know, in
+  // the order Matthew set: the person who invited me first, then people
+  // I've shared a room with, then friends-of-friends, then the newest
+  // members ("New here"). Every entry carries its honest reason. Never
+  // suggested: myself, my friends, anyone blocked either way, anyone I
+  // dismissed, anyone who turned "suggest me" off, and anyone with a
+  // request already between us.
+  if (req.method === 'POST' && pathname === '/friends/suggestions') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const me = state.people[deviceId];
+      if (!me) { sendJson(res, 200, { ok: true, suggestions: [], count: 0 }); return; }
+      const excluded = (id) =>
+        id === deviceId ||
+        areFriends(deviceId, id) ||
+        blockedEitherWay(deviceId, id) ||
+        listHas(state.dismissals, deviceId, id) ||
+        !settingsFor(id).suggestMe ||
+        !!pendingBetween(deviceId, id);
+      const tiers = [[], [], [], []];
+      const seen = new Set();
+      const put = (tier, id, reason) => {
+        if (seen.has(id) || excluded(id)) return;
+        const info = personInfo(id);
+        if (!info) return;
+        seen.add(id);
+        tiers[tier].push({ ...info, reason });
+      };
+      // Tier 0: the invite link, both directions.
+      const inviterId = uniquePersonByName(me.inviterName);
+      if (inviterId && inviterId !== deviceId) {
+        put(0, inviterId, (state.people[inviterId] || {}).name + ' invited you');
+      }
+      for (const [id, p] of Object.entries(state.people)) {
+        if (p.inviterName && me.name && p.inviterName.trim().toLowerCase() === me.name.trim().toLowerCase()) {
+          if (uniquePersonByName(p.inviterName) === deviceId) put(0, id, 'You invited ' + p.name);
+        }
+      }
+      // Tier 1: room-mates, most rooms shared first, then most recent.
+      const mates = Object.entries(state.roomMates[deviceId] || {})
+        .sort((a, b) => (b[1].rooms.length - a[1].rooms.length) || String(b[1].lastTs).localeCompare(String(a[1].lastTs)));
+      for (const [id] of mates) put(1, id, reasonBetween(deviceId, id));
+      // Tier 2: friends of my friends, most in common first.
+      const mutualRanked = Object.keys(state.people)
+        .map((id) => ({ id, n: mutualFriendIds(deviceId, id).length }))
+        .filter((x) => x.n > 0)
+        .sort((a, b) => b.n - a.n);
+      for (const x of mutualRanked) put(2, x.id, reasonBetween(deviceId, x.id));
+      // Tier 3: newest members first.
+      const newest = Object.keys(state.people).sort((a, b) =>
+        String(state.people[b].ts || '').localeCompare(String(state.people[a].ts || ''))
+      );
+      for (const id of newest) put(3, id, 'New here');
+      const suggestions = [].concat(...tiers).slice(0, 30);
+      sendJson(res, 200, { ok: true, suggestions, count: suggestions.length });
+    });
+    return;
+  }
+
+  // POST /friends/settings { deviceId, findByEmail?, suggestMe?,
+  // whoCanAdd? } — read or change my friend-finding switches. With no
+  // change fields it simply answers with the current settings. The
+  // switches are real: search, suggestions and request creation all
+  // read them on this server.
+  if (req.method === 'POST' && pathname === '/friends/settings') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const cur = settingsFor(deviceId);
+      const next = { ...cur };
+      if (typeof body.findByEmail === 'boolean') next.findByEmail = body.findByEmail;
+      if (typeof body.suggestMe === 'boolean') next.suggestMe = body.suggestMe;
+      if (typeof body.whoCanAdd === 'string') {
+        if (!['everybody', 'roommates', 'nobody'].includes(body.whoCanAdd)) {
+          sendJson(res, 400, { ok: false, error: 'whoCanAdd must be "everybody", "roommates" or "nobody"' });
+          return;
+        }
+        next.whoCanAdd = body.whoCanAdd;
+      }
+      state.friendSettings[deviceId] = next;
+      saveState();
+      sendJson(res, 200, { ok: true, settings: next });
+    });
     return;
   }
 
