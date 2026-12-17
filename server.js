@@ -26,6 +26,16 @@ const MAX_POSTS_STORED = 500; // oldest posts roll off beyond this
 const POSTS_RETURNED = 200; // GET /posts returns at most this many, newest first
 const MAX_COMMENTS_STORED = 5000; // total across all threads; oldest roll off
 const MAX_MESSAGES_STORED = 5000; // direct messages, total; oldest roll off
+// Stored visit history (2026-12-16, Matthew's build order): room visits
+// are kept, bounded two ways so data.json stays honest — at most this
+// many visits per device, and nothing older than this rolling window.
+const MAX_VISITS_PER_DEVICE = 100; // oldest visits roll off beyond this
+const VISIT_HISTORY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+// Visitor code numbers (2026-12-16, Matthew's build order): every new
+// visitor through the door gets the next number, starting here. Short
+// and human-readable ("visitor #1007"), theirs from then on, and NEVER
+// reused — the counter only ever moves forward.
+const VISITOR_CODE_START = 1001;
 // The profile shapes the platform already offers (oqDotShape in the site):
 const PERSON_SHAPES = new Set(['circle', 'square', 'star', 'heart', 'diamond', 'triangle']);
 // The ringtone ids the site's Sounds screen offers (ringtone library,
@@ -43,6 +53,8 @@ function emptyState() {
     areas: {}, // area -> { heart, emoji, comment, ping, answered }
     devices: {}, // deviceId -> last seen ISO timestamp (devices that DID something: heart/post/ping/presence/friend)
     visitors: {}, // deviceId -> last entered ISO timestamp (everyone who came through the front door, lookers included)
+    visitorCodes: {}, // deviceId -> code number (visitor #1001, #1002, ...) — assigned once at the door, never reused
+    nextVisitorCode: VISITOR_CODE_START, // the next number to hand out; only ever moves forward
     friendAdds: 0, // total friend adds/requests accepted, platform-wide (a count only — no names, no graph)
     posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts, edited }
     comments: [], // wall comments, oldest first: { id, postId, deviceId, name, text, ts, edited }
@@ -58,6 +70,7 @@ function emptyState() {
     friendSettings: {}, // deviceId -> { findByEmail, suggestMe, whoCanAdd }
     dismissals: {}, // deviceId -> [deviceId] — suggestions this person has permanently dismissed
     roomMates: {}, // deviceId -> { otherId: { rooms: [names], lastRoom, lastTs } } — who shared a room with whom (presence-derived)
+    visitHistory: {}, // deviceId -> [{ room, entered, left }] — stored room visits (2026-12-16). Rows hold ONLY room + timestamps, keyed by deviceId; a door-identified visitor's name/email is attached on READ from their people record (Matthew's call, 2026-12-16), never copied into the rows
     lastUpdated: null,
     startedAt: new Date().toISOString(),
   };
@@ -121,6 +134,18 @@ function cleanStoredMessage(m) {
   };
 }
 
+// One stored room visit. Only three facts ever survive a reload: the
+// room's name and the two timestamps. Anything else a hand-edited or
+// corrupted file tries to smuggle in under a visit is dropped here.
+function cleanStoredVisit(v) {
+  if (!v || typeof v !== 'object') return null;
+  if (typeof v.room !== 'string' || !v.room) return null;
+  const entered = cleanTs(v.entered);
+  const left = cleanTs(v.left);
+  if (!entered || !left) return null;
+  return { room: v.room.slice(0, MAX_FIELD_LEN), entered, left };
+}
+
 function loadState() {
   try {
     const raw = fs.readFileSync(DATA_FILE, 'utf8');
@@ -135,6 +160,21 @@ function loadState() {
       if (parsed.areas && typeof parsed.areas === 'object') state.areas = parsed.areas;
       if (parsed.devices && typeof parsed.devices === 'object') state.devices = parsed.devices;
       if (parsed.visitors && typeof parsed.visitors === 'object') state.visitors = parsed.visitors;
+      if (parsed.visitorCodes && typeof parsed.visitorCodes === 'object') {
+        for (const [id, code] of Object.entries(parsed.visitorCodes)) {
+          if (Number.isInteger(code) && code >= VISITOR_CODE_START) state.visitorCodes[id] = code;
+        }
+      }
+      // The counter must sit ahead of every number ever handed out, so
+      // a number can never be reused — even if the file was hand-edited.
+      const maxAssigned = Object.values(state.visitorCodes).reduce(
+        (m, c) => Math.max(m, c),
+        VISITOR_CODE_START - 1
+      );
+      state.nextVisitorCode =
+        Number.isInteger(parsed.nextVisitorCode) && parsed.nextVisitorCode > maxAssigned
+          ? parsed.nextVisitorCode
+          : maxAssigned + 1;
       if (Number.isFinite(parsed.friendAdds) && parsed.friendAdds >= 0) {
         state.friendAdds = Math.floor(parsed.friendAdds);
       }
@@ -228,6 +268,18 @@ function loadState() {
             }
           }
           state.roomMates[id] = clean;
+        }
+      }
+      if (parsed.visitHistory && typeof parsed.visitHistory === 'object') {
+        const cutoff = Date.now() - VISIT_HISTORY_WINDOW_MS;
+        for (const [id, list] of Object.entries(parsed.visitHistory)) {
+          if (!Array.isArray(list)) continue;
+          const clean = list
+            .map(cleanStoredVisit)
+            .filter(Boolean)
+            .filter((v) => Date.parse(v.left) >= cutoff)
+            .slice(-MAX_VISITS_PER_DEVICE);
+          if (clean.length) state.visitHistory[id] = clean;
         }
       }
       if (parsed.lastUpdated) state.lastUpdated = parsed.lastUpdated;
@@ -615,21 +667,158 @@ setInterval(() => {
 // ---------- room presence (numbers only, no names) ----------
 // A visitor's browser sends a small heartbeat (POST /presence) every
 // ~30 seconds while a room is open: just its anonymous deviceId and the
-// room's name. We keep, per device, only the room it is in right now
-// and when it last checked in — in memory only, never on disk, never
-// sent back out. What the charts read is a head-count per room, and a
-// device falls off the count ~75 seconds after its last heartbeat, so
-// the numbers are always "in the room right now", never a history.
+// room's name. The LIVE count works exactly as it always has: per
+// device we keep only the room it is in right now and when it last
+// checked in — in memory only — and a device falls off the count ~75
+// seconds after its last heartbeat, so the charts always read "in the
+// room right now".
+//
+// STORED VISIT HISTORY (added 2026-12-16, Matthew's build order: "We're
+// going to do the stored history."): alongside the live count, each
+// device's room visits are now ALSO written to disk as sessions — one
+// row per visit: { room, entered, left }. A session is derived from the
+// heartbeats, never one row per beat: it opens on the first beat in a
+// room and closes when the device checks out, moves to another room,
+// or goes quiet past the same ~75s TTL (then "left" is its last beat,
+// the last moment it was actually seen there). The stored rows hold
+// ONLY the room name and the two timestamps, keyed by deviceId — no
+// name, no email, no IP, no user agent is ever written into a row.
+// Identity rule (Matthew's call, 2026-12-16): a visitor who came in
+// through the door WITH an identity (the name/email they themselves
+// gave at the door, already held in the people record) has that door
+// identity presented alongside their history on the read path, so it
+// can be seen which known people went through the mall and where. A
+// visitor who came in as a looker — no door identity — stays anonymous
+// deviceId only. Nothing new is collected for this: the read reads the
+// door record that already exists. The history is bounded: at most
+// MAX_VISITS_PER_DEVICE visits per device and nothing older than the
+// VISIT_HISTORY_WINDOW_MS rolling window.
 
 const PRESENCE_TTL_MS = 75 * 1000;
 const presence = new Map(); // deviceId -> { room, ts } — memory only
+const openVisits = new Map(); // deviceId -> { room, entered, lastBeat } — memory only until the visit closes
+
+// Append one finished visit to the stored history and trim the
+// device's log back inside its two bounds (count + rolling window).
+function recordVisit(deviceId, visit) {
+  if (!Array.isArray(state.visitHistory[deviceId])) state.visitHistory[deviceId] = [];
+  const list = state.visitHistory[deviceId];
+  list.push(visit);
+  const cutoff = Date.now() - VISIT_HISTORY_WINDOW_MS;
+  state.visitHistory[deviceId] = list
+    .filter((v) => Date.parse(v.left) >= cutoff)
+    .slice(-MAX_VISITS_PER_DEVICE);
+  state.lastUpdated = new Date().toISOString();
+  saveState();
+}
+
+// Close the device's open visit, if any. leftMs is when the visit is
+// known to have ended: "now" for an explicit check-out or room change,
+// the last beat's time when the device simply went quiet.
+function closeVisit(deviceId, leftMs) {
+  const open = openVisits.get(deviceId);
+  if (!open) return;
+  openVisits.delete(deviceId);
+  recordVisit(deviceId, {
+    room: open.room,
+    entered: new Date(open.entered).toISOString(),
+    left: new Date(Math.max(leftMs, open.entered)).toISOString(),
+  });
+}
+
+// Close every still-open visit (used on shutdown, so a visit that was
+// in progress when the server stopped is not silently lost).
+function closeAllOpenVisits() {
+  for (const deviceId of [...openVisits.keys()]) {
+    const open = openVisits.get(deviceId);
+    closeVisit(deviceId, open ? open.lastBeat : Date.now());
+  }
+}
+
+// Sweep: a device that stopped beating without checking out has its
+// visit closed at its last beat once it is past the TTL.
+setInterval(() => {
+  const cutoff = Date.now() - PRESENCE_TTL_MS;
+  for (const [deviceId, open] of openVisits) {
+    if (open.lastBeat < cutoff) closeVisit(deviceId, open.lastBeat);
+  }
+}, 30000);
 
 function presenceBeat(deviceId, room) {
+  const now = Date.now();
   if (!room) {
+    closeVisit(deviceId, now); // explicit check-out: the visit ends now
     presence.delete(deviceId);
     return;
   }
-  presence.set(deviceId, { room, ts: Date.now() });
+  const open = openVisits.get(deviceId);
+  if (open && open.room === room && now - open.lastBeat <= PRESENCE_TTL_MS) {
+    open.lastBeat = now; // same visit, still going — just a heartbeat
+  } else {
+    // A different room, or the same room after a long quiet gap: the
+    // previous visit (if any) ended at its last beat, and a new one
+    // opens now.
+    if (open) closeVisit(deviceId, open.lastBeat);
+    openVisits.set(deviceId, { room, entered: now, lastBeat: now });
+  }
+  presence.set(deviceId, { room, ts: now });
+}
+
+// The visitor's code number, assigned on the spot if this device has
+// never been given one: the next number in sequence, theirs from then
+// on. Called at the door moments (/visit, /people) — the caller saves
+// state. Numbers are never reused: the counter only moves forward,
+// and loadState repairs it ahead of every assigned number on reload.
+function visitorCodeFor(deviceId) {
+  let code = state.visitorCodes[deviceId];
+  if (!Number.isInteger(code)) {
+    code = state.nextVisitorCode;
+    state.visitorCodes[deviceId] = code;
+    state.nextVisitorCode = code + 1;
+  }
+  return code;
+}
+
+// The door identity this device already holds, if any: the name and
+// email the visitor themselves gave at the front door, read from the
+// existing people record — nothing new is collected or stored to
+// answer this. Null for lookers (no door identity), who stay anonymous.
+function doorIdentity(deviceId) {
+  const p = state.people[deviceId];
+  if (!p) return null;
+  return { name: p.name || '', email: p.email || '' };
+}
+
+// The stored-history read shapes. Per device: the visit rows as stored,
+// plus the device's door identity when it has one. Aggregate: visits
+// per room over time — totals, how many distinct devices visited, and
+// a per-day count keyed on the day the visit began (UTC, the same day
+// shape reqDaily uses).
+function visitAggregate() {
+  const rooms = {};
+  let totalVisits = 0;
+  for (const [deviceId, list] of Object.entries(state.visitHistory)) {
+    for (const v of list) {
+      if (!rooms[v.room]) rooms[v.room] = { visits: 0, devices: new Set(), byDay: {} };
+      const r = rooms[v.room];
+      r.visits += 1;
+      r.devices.add(deviceId);
+      const day = String(v.entered).slice(0, 10);
+      r.byDay[day] = (r.byDay[day] || 0) + 1;
+      totalVisits += 1;
+    }
+  }
+  const out = {};
+  for (const [room, r] of Object.entries(rooms)) {
+    out[room] = { visits: r.visits, devices: r.devices.size, byDay: r.byDay };
+  }
+  return {
+    rooms: out,
+    totalVisits,
+    devicesWithHistory: Object.keys(state.visitHistory).length,
+    windowDays: Math.round(VISIT_HISTORY_WINDOW_MS / (24 * 60 * 60 * 1000)),
+    maxVisitsPerDevice: MAX_VISITS_PER_DEVICE,
+  };
 }
 
 function roomsNow() {
@@ -849,6 +1038,12 @@ const server = http.createServer((req, res) => {
       },
       roomsNow: now.roomsNow,
       inRoomsNow: now.inRoomsNow,
+      visitHistory: (() => {
+        const agg = visitAggregate();
+        const byRoom = {};
+        for (const [room, r] of Object.entries(agg.rooms)) byRoom[room] = r.visits;
+        return { totalVisits: agg.totalVisits, devices: agg.devicesWithHistory, byRoom };
+      })(),
       lastUpdated: state.lastUpdated,
       startedAt: state.startedAt,
     });
@@ -1442,9 +1637,10 @@ const server = http.createServer((req, res) => {
       const inviterName = cleanField(body.inviter) || prev.inviterName || '';
       state.people[deviceId] = { name, pic: mergedPic, shape: mergedShape, ring, email, inviterName, ts: new Date().toISOString() };
       state.devices[deviceId] = new Date().toISOString();
+      const visitorCode = visitorCodeFor(deviceId); // signing in at the door is a door moment too
       state.lastUpdated = new Date().toISOString();
       saveState();
-      sendJson(res, 200, { ok: true, deviceId, name, peopleCount: Object.keys(state.people).length });
+      sendJson(res, 200, { ok: true, deviceId, name, visitorCode, peopleCount: Object.keys(state.people).length });
     });
     return;
   }
@@ -1571,9 +1767,10 @@ const server = http.createServer((req, res) => {
         return;
       }
       state.visitors[deviceId] = new Date().toISOString();
+      const visitorCode = visitorCodeFor(deviceId); // their number, from this door visit on
       state.lastUpdated = new Date().toISOString();
       saveState();
-      sendJson(res, 200, { ok: true, visitorCount: Object.keys(state.visitors).length });
+      sendJson(res, 200, { ok: true, visitorCode, visitorCount: Object.keys(state.visitors).length });
     });
     return;
   }
@@ -1650,6 +1847,43 @@ const server = http.createServer((req, res) => {
   if (req.method === 'GET' && pathname === '/presence') {
     const now = roomsNow();
     sendJson(res, 200, { ok: true, roomsNow: now.roomsNow, inRoomsNow: now.inRoomsNow });
+    return;
+  }
+
+  // ---------- stored visit history reads (2026-12-16) ----------
+  // GET /history?deviceId=X — one device's stored room visits, oldest
+  // first: [{ room, entered, left }]. The answer also carries the
+  // device's visitor code number (visitor #1007 — the readable key for
+  // history and reports) and its door identity ({ name, email }) when
+  // the visitor came in through the door with one — the identity they
+  // gave at the door, read from the people record — and identity: null
+  // for a looker, who stays anonymous (Matthew's calls, 2026-12-16).
+  // A visit still in progress is not here yet; it is written when it
+  // closes.
+  if (req.method === 'GET' && pathname === '/history') {
+    const deviceId = cleanField(url.searchParams.get('deviceId'));
+    if (!deviceId) {
+      sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+      return;
+    }
+    const visits = state.visitHistory[deviceId] || [];
+    const visitorCode = Number.isInteger(state.visitorCodes[deviceId]) ? state.visitorCodes[deviceId] : null;
+    sendJson(res, 200, { ok: true, deviceId, visitorCode, identity: doorIdentity(deviceId), visits, count: visits.length });
+    return;
+  }
+
+  // GET /history/rooms — the aggregate the stat board reads: visits
+  // per room over time (totals, distinct devices, per-day counts).
+  if (req.method === 'GET' && pathname === '/history/rooms') {
+    const agg = visitAggregate();
+    sendJson(res, 200, {
+      ok: true,
+      rooms: agg.rooms,
+      totalVisits: agg.totalVisits,
+      devicesWithHistory: agg.devicesWithHistory,
+      windowDays: agg.windowDays,
+      maxVisitsPerDevice: agg.maxVisitsPerDevice,
+    });
     return;
   }
 
@@ -2071,10 +2305,12 @@ server.listen(PORT, () => {
 });
 
 process.on('SIGTERM', () => {
+  closeAllOpenVisits(); // stored history: don't lose visits in progress
   saveStateNow();
   server.close(() => process.exit(0));
 });
 process.on('SIGINT', () => {
+  closeAllOpenVisits();
   saveStateNow();
   server.close(() => process.exit(0));
 });
