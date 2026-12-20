@@ -26,6 +26,18 @@ const MAX_POSTS_STORED = 500; // oldest posts roll off beyond this
 const POSTS_RETURNED = 200; // GET /posts returns at most this many, newest first
 const MAX_COMMENTS_STORED = 5000; // total across all threads; oldest roll off
 const MAX_MESSAGES_STORED = 5000; // direct messages, total; oldest roll off
+// Code cards (Dec 19, wall code cards travel to every device): a post may
+// carry ONE code card { label, code }. The code is data, never code to
+// run — it is stored and handed back byte-for-byte (no trim, no quote
+// conversion, and never cut off mid-snippet: over the cap the card is
+// absent, not truncated — a half snippet is broken code).
+const MAX_CODECARD_LABEL_LEN = 120; // the card's file-name label
+const MAX_CODECARD_CODE_LEN = 20000; // the snippet itself
+// POST /post gets a bigger body budget than the other content endpoints:
+// a max-size code card (20,000 chars, multi-byte ones included) riding
+// with a max-size post text must still fit. Comments/edits keep the
+// smaller MAX_CONTENT_BODY_BYTES above, exactly as today.
+const MAX_POST_BODY_BYTES = 96 * 1024;
 // The profile shapes the platform already offers (oqDotShape in the site):
 const PERSON_SHAPES = new Set(['circle', 'square', 'star', 'heart', 'diamond', 'triangle']);
 // The ringtone ids the site's Sounds screen offers (ringtone library,
@@ -46,7 +58,7 @@ function emptyState() {
     friendAdds: 0, // total friend adds/requests accepted, platform-wide (a count only — no names, no graph)
     vrEntries: 0, // total VR sessions actually entered, platform-wide (Dec 19, Matthew: "keep count on that too" — a count only)
     vrAreas: { town: 0, game: 0 }, // the same VR entries split by where they stepped in: the town or the game
-    posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts, edited }
+    posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts, edited, codeCard? }
     comments: [], // wall comments, oldest first: { id, postId, deviceId, name, text, ts, edited }
     pushSubs: [], // web-push subscriptions: { endpoint, keys: { p256dh, auth }, deviceId?, name? }
     people: {}, // deviceId -> { name, ts } — who has come through the door (name from the door record)
@@ -68,7 +80,7 @@ function emptyState() {
 function cleanStoredPost(p) {
   if (!p || typeof p !== 'object') return null;
   if (typeof p.id !== 'string' || typeof p.text !== 'string') return null;
-  return {
+  const out = {
     id: p.id,
     deviceId: typeof p.deviceId === 'string' ? p.deviceId : null,
     name: typeof p.name === 'string' ? p.name : 'Anonymous',
@@ -76,6 +88,12 @@ function cleanStoredPost(p) {
     ts: typeof p.ts === 'string' ? p.ts : null,
     edited: typeof p.edited === 'string' ? p.edited : null,
   };
+  // A stored code card rides along only if it still passes the same
+  // cleaning as a fresh one — a card written by anything else (or by an
+  // older/newer build with different limits) drops off, never corrupts.
+  const cc = cleanCodeCard(p.codeCard);
+  if (cc) out.codeCard = cc;
+  return out;
 }
 
 function cleanStoredComment(c) {
@@ -315,6 +333,24 @@ function cleanText(value) {
   return v;
 }
 
+// Optional code card on a wall post: { label, code }, both strings.
+// Defensive by design — anything malformed coerces to ABSENT (null) and
+// the post itself still posts, just without a card:
+//   - not a plain object, or code missing / not a string / empty -> null
+//   - code longer than MAX_CODECARD_CODE_LEN -> null (NEVER truncated:
+//     a cut-off snippet is broken code, and the code string is never
+//     transformed in any way — no trim, no quote conversion, nothing)
+//   - label missing / not a string -> '' (the module shows its default)
+//   - label longer than the cap -> capped, like other display fields
+// The returned object is a fresh { label, code } — no other keys ride.
+function cleanCodeCard(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (typeof value.code !== 'string' || !value.code) return null;
+  if (value.code.length > MAX_CODECARD_CODE_LEN) return null;
+  const label = typeof value.label === 'string' ? value.label.slice(0, MAX_CODECARD_LABEL_LEN) : '';
+  return { label, code: value.code };
+}
+
 // Optional client timestamp: keep it only if it parses as a real date.
 function cleanTs(value) {
   if (typeof value !== 'string') return null;
@@ -380,7 +416,7 @@ function commentCountFor(postId) {
 }
 
 function publicPost(p) {
-  return {
+  const out = {
     id: p.id,
     deviceId: p.deviceId,
     name: p.name,
@@ -389,6 +425,10 @@ function publicPost(p) {
     edited: p.edited || null,
     commentCount: commentCountFor(p.id),
   };
+  // Only posts that carry a card grow the extra key — every other post
+  // serializes exactly as it did before code cards existed.
+  if (p.codeCard) out.codeCard = { label: p.codeCard.label, code: p.codeCard.code };
+  return out;
 }
 
 // ---------- web push (the buzz) ----------
@@ -955,7 +995,7 @@ const server = http.createServer((req, res) => {
   // untouched by these (the site still reports hearts/comments via /event).
 
   if (req.method === 'POST' && pathname === '/post') {
-    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+    readJsonBody(req, MAX_POST_BODY_BYTES, (err, body) => {
       if (err === 'too large') {
         sendJson(res, 413, { ok: false, error: 'body too large' });
         return;
@@ -987,6 +1027,10 @@ const server = http.createServer((req, res) => {
         ts: cleanTs(body.ts) || new Date().toISOString(),
         edited: null, // set to an ISO timestamp by POST /post/edit
       };
+      // Optional code card (Dec 19): cleaned defensively; a malformed or
+      // oversized card simply doesn't ride — the post itself still posts.
+      const codeCard = cleanCodeCard(body.codeCard);
+      if (codeCard) post.codeCard = codeCard;
       state.posts.push(post);
       while (state.posts.length > MAX_POSTS_STORED) state.posts.shift();
       state.devices[deviceId] = new Date().toISOString();
