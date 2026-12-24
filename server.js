@@ -58,6 +58,8 @@ function emptyState() {
     friendAdds: 0, // total friend adds/requests accepted, platform-wide (a count only — no names, no graph)
     vrEntries: 0, // total VR sessions actually entered, platform-wide (Dec 19, Matthew: "keep count on that too" — a count only)
     vrAreas: { town: 0, game: 0 }, // the same VR entries split by where they stepped in: the town or the game
+    parachuteJumps: 0, // total Tower parachute jumps that reached the ground, platform-wide (Dec 24 — a count only)
+    parachuteJumpers: {}, // anonymous per-device token -> first jump ISO timestamp (the "how many people" count — tokens only: no names, no IPs, no user agents)
     posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts, edited, codeCard? }
     comments: [], // wall comments, oldest first: { id, postId, deviceId, name, text, ts, edited }
     pushSubs: [], // web-push subscriptions: { endpoint, keys: { p256dh, auth }, deviceId?, name? }
@@ -166,6 +168,14 @@ function loadState() {
           if (Number.isFinite(parsed.vrAreas[a]) && parsed.vrAreas[a] >= 0) {
             state.vrAreas[a] = Math.floor(parsed.vrAreas[a]);
           }
+        }
+      }
+      if (Number.isFinite(parsed.parachuteJumps) && parsed.parachuteJumps >= 0) {
+        state.parachuteJumps = Math.floor(parsed.parachuteJumps);
+      }
+      if (parsed.parachuteJumpers && typeof parsed.parachuteJumpers === 'object') {
+        for (const [tok, ts] of Object.entries(parsed.parachuteJumpers)) {
+          if (typeof ts === 'string') state.parachuteJumpers[tok.slice(0, MAX_FIELD_LEN)] = ts;
         }
       }
       if (Array.isArray(parsed.posts)) {
@@ -894,6 +904,8 @@ const server = http.createServer((req, res) => {
       friendAdds: state.friendAdds,
       vrEntries: state.vrEntries,
       vrAreas: state.vrAreas,
+      parachuteJumps: state.parachuteJumps,
+      parachutePeople: Object.keys(state.parachuteJumpers).length,
       peopleCount: Object.keys(state.people).length,
       messageCount: state.messages.length,
       countLabels: {
@@ -901,6 +913,8 @@ const server = http.createServer((req, res) => {
         deviceCount: 'devices that did something (heart, post, ping, presence, friend add)',
         friendAdds: 'friend requests/adds accepted, platform-wide total',
         vrEntries: 'times somebody actually stepped into VR (town + game together; vrAreas splits the two)',
+        parachuteJumps: 'Tower parachute jumps that reached the ground, platform-wide total',
+        parachutePeople: 'people who have jumped off the Tower (anonymous per-device tokens — one token, one person)',
       },
       roomsNow: now.roomsNow,
       inRoomsNow: now.inRoomsNow,
@@ -1704,6 +1718,58 @@ const server = http.createServer((req, res) => {
       state.lastUpdated = new Date().toISOString();
       saveState();
       sendJson(res, 200, { ok: true, vrEntries: state.vrEntries, vrAreas: state.vrAreas });
+    });
+    return;
+  }
+
+  // ---------- parachute counts (Dec 24) ----------
+  // POST /parachute/jump { token } — one Tower parachute jump reached
+  // the ground. Matthew approved the platform-wide count (Dec 24,
+  // 10:15 EST: "Yes I want it"). token is an anonymous per-device
+  // token the town page generates once and keeps in localStorage —
+  // no name, no IP and no user agent is read or stored, the same
+  // rule as the door counts. jumps counts EVERY landing; the
+  // jumpers set counts PEOPLE (one token = one person). The honest
+  // limit: a person who clears their browser storage comes back as
+  // a new token, so people is "devices that have jumped", counted
+  // as people the same way visitorCount counts lookers.
+  if (req.method === 'POST' && pathname === '/parachute/jump') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const token = cleanField(body.token);
+      if (!token) {
+        sendJson(res, 400, { ok: false, error: 'token is required (string, max 128 chars)' });
+        return;
+      }
+      state.parachuteJumps += 1;
+      if (!state.parachuteJumpers[token]) {
+        state.parachuteJumpers[token] = new Date().toISOString();
+      }
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, {
+        ok: true,
+        people: Object.keys(state.parachuteJumpers).length,
+        jumps: state.parachuteJumps,
+      });
+    });
+    return;
+  }
+
+  // GET /parachute/totals — the same two numbers, read-only, so the
+  // town (and the media-center chart) can show them without jumping.
+  if (req.method === 'GET' && pathname === '/parachute/totals') {
+    sendJson(res, 200, {
+      ok: true,
+      people: Object.keys(state.parachuteJumpers).length,
+      jumps: state.parachuteJumps,
     });
     return;
   }
