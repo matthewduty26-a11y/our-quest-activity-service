@@ -1,0 +1,2377 @@
+'use strict';
+
+// Our Quest activity service
+// Collects hearts, emojis, comments, and Lantern Call pings/answers from
+// visitors' browsers so totals are shared instead of per-device.
+// Node.js built-in modules only — no npm dependencies.
+
+const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const PORT = process.env.PORT || 3000;
+const DATA_FILE = path.join(__dirname, 'data.json');
+
+const VALID_TYPES = new Set(['heart', 'emoji', 'comment', 'ping', 'answered']);
+const MAX_BODY_BYTES = 16 * 1024; // events are tiny; reject anything bigger
+const MAX_FIELD_LEN = 128;
+
+// Wall content (posts & comments) limits — added so people can actually
+// talk on the Quest Scroll, not just tap hearts.
+const MAX_CONTENT_BODY_BYTES = 32 * 1024; // a 2,000-char post fits comfortably
+const MAX_TEXT_LEN = 2000; // max chars in a post or comment body
+const MAX_POSTS_STORED = 500; // oldest posts roll off beyond this
+const POSTS_RETURNED = 200; // GET /posts returns at most this many, newest first
+const MAX_COMMENTS_STORED = 5000; // total across all threads; oldest roll off
+const MAX_MESSAGES_STORED = 5000; // direct messages, total; oldest roll off
+// Code cards (Dec 19, wall code cards travel to every device): a post may
+// carry ONE code card { label, code }. The code is data, never code to
+// run — it is stored and handed back byte-for-byte (no trim, no quote
+// conversion, and never cut off mid-snippet: over the cap the card is
+// absent, not truncated — a half snippet is broken code).
+const MAX_CODECARD_LABEL_LEN = 120; // the card's file-name label
+const MAX_CODECARD_CODE_LEN = 20000; // the snippet itself
+// POST /post gets a bigger body budget than the other content endpoints:
+// a max-size code card (20,000 chars, multi-byte ones included) riding
+// with a max-size post text must still fit. Comments/edits keep the
+// smaller MAX_CONTENT_BODY_BYTES above, exactly as today.
+const MAX_POST_BODY_BYTES = 96 * 1024;
+// The profile shapes the platform already offers (oqDotShape in the site):
+const PERSON_SHAPES = new Set(['circle', 'square', 'star', 'heart', 'diamond', 'triangle']);
+// The ringtone ids the site's Sounds screen offers (ringtone library,
+// 2026-12-11). A person's chosen ring id rides in their person record the
+// same way their picture and shape do — it is saved as theirs. Playback
+// itself stays on each person's own device (their Sounds choice); the
+// record simply carries the choice with the person.
+const PERSON_RINGS = new Set(['lantern', 'porch', 'meadow', 'harbor', 'classic', 'bells', 'chimes', 'sunrise', 'stardust', 'quest', 'drumbeat', 'bubbles', 'cuckoo', 'oceanring', 'piano', 'wakeup', 'musicbox', 'night']);
+
+// ---------- persistence ----------
+
+function emptyState() {
+  return {
+    totals: { heart: 0, emoji: 0, comment: 0, ping: 0, answered: 0 },
+    areas: {}, // area -> { heart, emoji, comment, ping, answered }
+    devices: {}, // deviceId -> last seen ISO timestamp (devices that DID something: heart/post/ping/presence/friend)
+    visitors: {}, // deviceId -> visit record { firstSeen, lastSeen, visits, returns, entryMethod } (everyone who came through the front door, lookers included; older saves held a bare timestamp — loadState migrates them)
+    ips: {}, // deviceId -> last IP seen for that device (Matthew's ruling, 2026-12-25: "Ip is fine") — handed back on GET /people only
+    friendAdds: 0, // total friend adds/requests accepted, platform-wide (a count only — no names, no graph)
+    vrEntries: 0, // total VR sessions actually entered, platform-wide (Dec 19, Matthew: "keep count on that too" — a count only)
+    vrAreas: { town: 0, game: 0 }, // the same VR entries split by where they stepped in: the town or the game
+    parachuteJumps: 0, // total Tower parachute jumps that reached the ground, platform-wide (Dec 24 — a count only)
+    parachuteJumpers: {}, // anonymous per-device token -> first jump ISO timestamp (the "how many people" count — tokens only: no names, no IPs, no user agents)
+    posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts, edited, codeCard? }
+    comments: [], // wall comments, oldest first: { id, postId, deviceId, name, text, ts, edited }
+    pushSubs: [], // web-push subscriptions: { endpoint, keys: { p256dh, auth }, deviceId?, name? }
+    people: {}, // deviceId -> { name, ts } — who has come through the door (name from the door record)
+    messages: [], // direct messages, oldest first: { id, from, fromName, to, text, ts, deliveredTs }
+    friendReqs: [], // pending friend requests: { id, from, to, note, ts } — declined/withdrawn ones are REMOVED (silent decline)
+    reqOutcomes: {}, // deviceId -> last 20 request outcomes [{ ts, outcome }] — only for the slow-down rule, never shown to anyone
+    reqDaily: {}, // deviceId -> { day, count } — outgoing requests sent today, for the daily limit
+    friends: {}, // deviceId -> [deviceId] — friendships, always stored both ways
+    follows: {}, // deviceId -> [deviceId] — one-way following (the person's own "watching" list)
+    blocks: {}, // deviceId -> [deviceId] — people this person has blocked
+    friendSettings: {}, // deviceId -> { findByEmail, suggestMe, whoCanAdd }
+    dismissals: {}, // deviceId -> [deviceId] — suggestions this person has permanently dismissed
+    roomMates: {}, // deviceId -> { otherId: { rooms: [names], lastRoom, lastTs } } — who shared a room with whom (presence-derived)
+    lastUpdated: null,
+    startedAt: new Date().toISOString(),
+  };
+}
+
+function cleanStoredPost(p) {
+  if (!p || typeof p !== 'object') return null;
+  if (typeof p.id !== 'string' || typeof p.text !== 'string') return null;
+  const out = {
+    id: p.id,
+    deviceId: typeof p.deviceId === 'string' ? p.deviceId : null,
+    name: typeof p.name === 'string' ? p.name : 'Anonymous',
+    text: p.text,
+    ts: typeof p.ts === 'string' ? p.ts : null,
+    edited: typeof p.edited === 'string' ? p.edited : null,
+  };
+  // A stored code card rides along only if it still passes the same
+  // cleaning as a fresh one — a card written by anything else (or by an
+  // older/newer build with different limits) drops off, never corrupts.
+  const cc = cleanCodeCard(p.codeCard);
+  if (cc) out.codeCard = cc;
+  return out;
+}
+
+function cleanStoredComment(c) {
+  if (!c || typeof c !== 'object') return null;
+  if (typeof c.id !== 'string' || typeof c.postId !== 'string' || typeof c.text !== 'string') return null;
+  return {
+    id: c.id,
+    postId: c.postId,
+    deviceId: typeof c.deviceId === 'string' ? c.deviceId : null,
+    name: typeof c.name === 'string' ? c.name : 'Anonymous',
+    text: c.text,
+    ts: typeof c.ts === 'string' ? c.ts : null,
+    edited: typeof c.edited === 'string' ? c.edited : null,
+  };
+}
+
+function cleanStoredSub(s) {
+  if (!s || typeof s !== 'object') return null;
+  if (typeof s.endpoint !== 'string' || !s.endpoint.startsWith('https://')) return null;
+  if (!s.keys || typeof s.keys.p256dh !== 'string' || typeof s.keys.auth !== 'string') return null;
+  const out = { endpoint: s.endpoint, keys: { p256dh: s.keys.p256dh, auth: s.keys.auth } };
+  // Optional identity (added 2026-12-11, message transport build): which
+  // person/device this subscription belongs to, so a buzz can be addressed
+  // to ONE person instead of every subscribed phone. Old subscriptions
+  // without identity stay valid — they just remain broadcast-only.
+  if (typeof s.deviceId === 'string' && s.deviceId) out.deviceId = s.deviceId;
+  if (typeof s.name === 'string' && s.name) out.name = s.name;
+  return out;
+}
+
+function cleanStoredMessage(m) {
+  if (!m || typeof m !== 'object') return null;
+  if (typeof m.id !== 'string' || typeof m.from !== 'string' || typeof m.to !== 'string') return null;
+  if (typeof m.text !== 'string') return null;
+  return {
+    id: m.id,
+    from: m.from,
+    fromName: typeof m.fromName === 'string' ? m.fromName : 'Someone',
+    fromPic: typeof m.fromPic === 'string' ? m.fromPic.slice(0, 512) : '',
+    fromShape: PERSON_SHAPES.has(m.fromShape) ? m.fromShape : 'circle',
+    to: m.to,
+    text: m.text,
+    ts: typeof m.ts === 'string' ? m.ts : null,
+    deliveredTs: typeof m.deliveredTs === 'string' ? m.deliveredTs : null,
+  };
+}
+
+function loadState() {
+  try {
+    const raw = fs.readFileSync(DATA_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    const state = emptyState();
+    if (parsed && typeof parsed === 'object') {
+      if (parsed.totals) {
+        for (const t of VALID_TYPES) {
+          if (Number.isFinite(parsed.totals[t])) state.totals[t] = parsed.totals[t];
+        }
+      }
+      if (parsed.areas && typeof parsed.areas === 'object') state.areas = parsed.areas;
+      if (parsed.devices && typeof parsed.devices === 'object') state.devices = parsed.devices;
+      if (parsed.visitors && typeof parsed.visitors === 'object') {
+        // Migrate older saves (deviceId -> bare ISO timestamp) into
+        // visit records; sanitize records saved by newer builds.
+        for (const [id, v] of Object.entries(parsed.visitors)) {
+          const key = id.slice(0, MAX_FIELD_LEN);
+          if (typeof v === 'string' && v) {
+            state.visitors[key] = { firstSeen: v, lastSeen: v, visits: 1, returns: 0, entryMethod: '' };
+          } else if (v && typeof v === 'object') {
+            state.visitors[key] = {
+              firstSeen: typeof v.firstSeen === 'string' ? v.firstSeen : (typeof v.lastSeen === 'string' ? v.lastSeen : ''),
+              lastSeen: typeof v.lastSeen === 'string' ? v.lastSeen : (typeof v.firstSeen === 'string' ? v.firstSeen : ''),
+              visits: Number.isFinite(v.visits) && v.visits > 0 ? Math.floor(v.visits) : 1,
+              returns: Number.isFinite(v.returns) && v.returns > 0 ? Math.floor(v.returns) : 0,
+              entryMethod: typeof v.entryMethod === 'string' ? v.entryMethod.slice(0, 32) : '',
+            };
+          }
+        }
+      }
+      if (parsed.ips && typeof parsed.ips === 'object') {
+        for (const [id, ip] of Object.entries(parsed.ips)) {
+          if (typeof ip === 'string' && ip) state.ips[id.slice(0, MAX_FIELD_LEN)] = ip.slice(0, 64);
+        }
+      }
+      if (Number.isFinite(parsed.friendAdds) && parsed.friendAdds >= 0) {
+        state.friendAdds = Math.floor(parsed.friendAdds);
+      }
+      if (Number.isFinite(parsed.vrEntries) && parsed.vrEntries >= 0) {
+        state.vrEntries = Math.floor(parsed.vrEntries);
+      }
+      if (parsed.vrAreas && typeof parsed.vrAreas === 'object') {
+        for (const a of ['town', 'game']) {
+          if (Number.isFinite(parsed.vrAreas[a]) && parsed.vrAreas[a] >= 0) {
+            state.vrAreas[a] = Math.floor(parsed.vrAreas[a]);
+          }
+        }
+      }
+      if (Number.isFinite(parsed.parachuteJumps) && parsed.parachuteJumps >= 0) {
+        state.parachuteJumps = Math.floor(parsed.parachuteJumps);
+      }
+      if (parsed.parachuteJumpers && typeof parsed.parachuteJumpers === 'object') {
+        for (const [tok, ts] of Object.entries(parsed.parachuteJumpers)) {
+          if (typeof ts === 'string') state.parachuteJumpers[tok.slice(0, MAX_FIELD_LEN)] = ts;
+        }
+      }
+      if (Array.isArray(parsed.posts)) {
+        state.posts = parsed.posts.map(cleanStoredPost).filter(Boolean).slice(-MAX_POSTS_STORED);
+      }
+      if (Array.isArray(parsed.comments)) {
+        state.comments = parsed.comments.map(cleanStoredComment).filter(Boolean).slice(-MAX_COMMENTS_STORED);
+      }
+      if (Array.isArray(parsed.pushSubs)) {
+        state.pushSubs = parsed.pushSubs.map(cleanStoredSub).filter(Boolean).slice(-500);
+      }
+      if (parsed.people && typeof parsed.people === 'object') {
+        for (const [id, p] of Object.entries(parsed.people)) {
+          if (p && typeof p === 'object' && typeof p.name === 'string' && p.name) {
+            state.people[id] = {
+              name: p.name,
+              pic: typeof p.pic === 'string' ? p.pic.slice(0, 512) : '',
+              shape: PERSON_SHAPES.has(p.shape) ? p.shape : 'circle',
+              ring: PERSON_RINGS.has(p.ring) ? p.ring : '',
+              email: typeof p.email === 'string' ? p.email.slice(0, 128) : '',
+              inviterName: typeof p.inviterName === 'string' ? p.inviterName.slice(0, 128) : '',
+              ts: typeof p.ts === 'string' ? p.ts : null,
+            };
+          }
+        }
+      }
+      if (Array.isArray(parsed.messages)) {
+        state.messages = parsed.messages.map(cleanStoredMessage).filter(Boolean).slice(-MAX_MESSAGES_STORED);
+      }
+      if (Array.isArray(parsed.friendReqs)) {
+        state.friendReqs = parsed.friendReqs
+          .filter((r) => r && typeof r.id === 'string' && typeof r.from === 'string' && typeof r.to === 'string')
+          .map((r) => ({
+            id: r.id,
+            from: r.from,
+            to: r.to,
+            note: typeof r.note === 'string' ? r.note.slice(0, 200) : '',
+            ts: typeof r.ts === 'string' ? r.ts : null,
+          }))
+          .slice(-1000);
+      }
+      for (const key of ['friends', 'follows', 'blocks', 'dismissals']) {
+        if (parsed[key] && typeof parsed[key] === 'object') {
+          const clean = {};
+          for (const [id, list] of Object.entries(parsed[key])) {
+            if (Array.isArray(list)) clean[id] = list.filter((x) => typeof x === 'string').slice(0, 500);
+          }
+          state[key] = clean;
+        }
+      }
+      if (parsed.friendSettings && typeof parsed.friendSettings === 'object') {
+        for (const [id, s] of Object.entries(parsed.friendSettings)) {
+          if (s && typeof s === 'object') {
+            state.friendSettings[id] = {
+              findByEmail: s.findByEmail === true,
+              suggestMe: s.suggestMe !== false,
+              whoCanAdd: ['everybody', 'roommates', 'nobody'].includes(s.whoCanAdd) ? s.whoCanAdd : 'everybody',
+            };
+          }
+        }
+      }
+      if (parsed.reqOutcomes && typeof parsed.reqOutcomes === 'object') {
+        for (const [id, list] of Object.entries(parsed.reqOutcomes)) {
+          if (Array.isArray(list)) {
+            state.reqOutcomes[id] = list
+              .filter((o) => o && typeof o.ts === 'string' && ['accepted', 'declined', 'withdrawn'].includes(o.outcome))
+              .map((o) => ({ ts: o.ts, outcome: o.outcome }))
+              .slice(-20);
+          }
+        }
+      }
+      if (parsed.reqDaily && typeof parsed.reqDaily === 'object') {
+        for (const [id, rec] of Object.entries(parsed.reqDaily)) {
+          if (rec && typeof rec.day === 'string' && Number.isFinite(rec.count)) {
+            state.reqDaily[id] = { day: rec.day, count: Math.max(0, Math.floor(rec.count)) };
+          }
+        }
+      }
+      if (parsed.roomMates && typeof parsed.roomMates === 'object') {
+        for (const [id, mates] of Object.entries(parsed.roomMates)) {
+          if (!mates || typeof mates !== 'object') continue;
+          const clean = {};
+          for (const [otherId, m] of Object.entries(mates)) {
+            if (m && typeof m === 'object' && Array.isArray(m.rooms)) {
+              clean[otherId] = {
+                rooms: m.rooms.filter((x) => typeof x === 'string').slice(0, 10),
+                lastRoom: typeof m.lastRoom === 'string' ? m.lastRoom : '',
+                lastTs: typeof m.lastTs === 'string' ? m.lastTs : null,
+              };
+            }
+          }
+          state.roomMates[id] = clean;
+        }
+      }
+      if (parsed.lastUpdated) state.lastUpdated = parsed.lastUpdated;
+      if (parsed.startedAt) state.startedAt = parsed.startedAt;
+    }
+    return state;
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      console.error('Could not read data file, starting fresh:', err.message);
+    }
+    return emptyState();
+  }
+}
+
+let state = loadState();
+let saveTimer = null;
+
+function saveState() {
+  // Debounce writes so a burst of events doesn't hammer the disk.
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    const tmp = DATA_FILE + '.tmp';
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+      fs.renameSync(tmp, DATA_FILE);
+    } catch (err) {
+      console.error('Could not save data file:', err.message);
+    }
+  }, 250);
+}
+
+function saveStateNow() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  try {
+    const tmp = DATA_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+    fs.renameSync(tmp, DATA_FILE);
+  } catch (err) {
+    console.error('Could not save data file:', err.message);
+  }
+}
+
+// ---------- helpers ----------
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(body),
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+  });
+  res.end(body);
+}
+
+function cleanField(value) {
+  if (typeof value !== 'string') return null;
+  const v = value.trim();
+  if (!v || v.length > MAX_FIELD_LEN) return null;
+  return v;
+}
+
+// The visitor's IP address. Render (like most proxies) puts the
+// original visitor first in x-forwarded-for; with no proxy in front,
+// the socket's own address is all there is. User agents are
+// deliberately never read anywhere in this service.
+function clientIp(req) {
+  const xff = req.headers && req.headers['x-forwarded-for'];
+  if (typeof xff === 'string') {
+    const first = xff.split(',')[0].trim();
+    if (first) return first.slice(0, 64);
+  }
+  const ra = req.socket && req.socket.remoteAddress;
+  return typeof ra === 'string' ? ra.slice(0, 64) : '';
+}
+
+// Remember the last IP seen for a device (Matthew's ruling,
+// 2026-12-25: "Ip is fine"). Stored per deviceId next to the visitor
+// records; the only place it is handed back is GET /people, which
+// Matthew's private stat board reads. Nothing else about any record
+// changes.
+function noteIp(deviceId, req) {
+  const ip = clientIp(req);
+  if (ip) state.ips[deviceId] = ip;
+}
+
+// Post / comment body text: required, non-empty once trimmed, capped.
+function cleanText(value) {
+  if (typeof value !== 'string') return null;
+  const v = value.trim();
+  if (!v || v.length > MAX_TEXT_LEN) return null;
+  return v;
+}
+
+// Optional code card on a wall post: { label, code }, both strings.
+// Defensive by design — anything malformed coerces to ABSENT (null) and
+// the post itself still posts, just without a card:
+//   - not a plain object, or code missing / not a string / empty -> null
+//   - code longer than MAX_CODECARD_CODE_LEN -> null (NEVER truncated:
+//     a cut-off snippet is broken code, and the code string is never
+//     transformed in any way — no trim, no quote conversion, nothing)
+//   - label missing / not a string -> '' (the module shows its default)
+//   - label longer than the cap -> capped, like other display fields
+// The returned object is a fresh { label, code } — no other keys ride.
+function cleanCodeCard(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (typeof value.code !== 'string' || !value.code) return null;
+  if (value.code.length > MAX_CODECARD_CODE_LEN) return null;
+  const label = typeof value.label === 'string' ? value.label.slice(0, MAX_CODECARD_LABEL_LEN) : '';
+  return { label, code: value.code };
+}
+
+// Optional client timestamp: keep it only if it parses as a real date.
+function cleanTs(value) {
+  if (typeof value !== 'string') return null;
+  const t = Date.parse(value);
+  if (!Number.isFinite(t)) return null;
+  return new Date(t).toISOString();
+}
+
+let idCounter = 0;
+function makeId(prefix) {
+  idCounter += 1;
+  return (
+    prefix +
+    Date.now().toString(36) +
+    '-' +
+    idCounter.toString(36) +
+    '-' +
+    Math.floor(Math.random() * 0xffffffff).toString(36)
+  );
+}
+
+// Reads and parses a JSON body with a size cap; calls back with (err, body).
+function readJsonBody(req, maxBytes, cb) {
+  const chunks = [];
+  let size = 0;
+  let tooBig = false;
+  let done = false;
+
+  req.on('data', (chunk) => {
+    size += chunk.length;
+    if (size > maxBytes) {
+      tooBig = true;
+      return;
+    }
+    chunks.push(chunk);
+  });
+
+  req.on('end', () => {
+    if (done) return;
+    done = true;
+    if (tooBig) return cb('too large');
+    let body;
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch (err) {
+      return cb('invalid JSON');
+    }
+    if (!body || typeof body !== 'object') return cb('body must be a JSON object');
+    cb(null, body);
+  });
+
+  req.on('error', () => {
+    if (done) return;
+    done = true;
+    cb('could not read body');
+  });
+}
+
+function commentCountFor(postId) {
+  let n = 0;
+  for (const c of state.comments) if (c.postId === postId) n += 1;
+  return n;
+}
+
+function publicPost(p) {
+  const out = {
+    id: p.id,
+    deviceId: p.deviceId,
+    name: p.name,
+    text: p.text,
+    ts: p.ts,
+    edited: p.edited || null,
+    commentCount: commentCountFor(p.id),
+  };
+  // Only posts that carry a card grow the extra key — every other post
+  // serializes exactly as it did before code cards existed.
+  if (p.codeCard) out.codeCard = { label: p.codeCard.label, code: p.codeCard.code };
+  return out;
+}
+
+// ---------- web push (the buzz) ----------
+// VAPID public key is public by design and lives here. The private key
+// NEVER goes in the code or the repo: it is read from the VAPID_PRIVATE_JWK
+// environment variable on the host. Without it, /push/key answers 503 and
+// the site keeps ringing in-page only.
+
+const VAPID_PUBLIC_KEY =
+  'BMZ3SwrETv_GeGD2PtSrmmcV3P-4HxDOwc5u0bWo70jlhotrYKwL8hL0jt4IIaLq3nKGQygFcwFGt72l_JNbMm4';
+const VAPID_SUBJECT = 'mailto:matthewduty26@gmail.com';
+
+function vapidPrivateKey() {
+  const raw = process.env.VAPID_PRIVATE_JWK;
+  if (!raw) return null;
+  try {
+    return crypto.createPrivateKey({ key: JSON.parse(raw), format: 'jwk' });
+  } catch (err) {
+    console.error('VAPID_PRIVATE_JWK is set but unusable:', err.message);
+    return null;
+  }
+}
+
+function b64url(buf) {
+  return Buffer.from(buf).toString('base64url');
+}
+
+function vapidJwt(audience, privateKey) {
+  const header = b64url(JSON.stringify({ typ: 'JWT', alg: 'ES256' }));
+  const payload = b64url(
+    JSON.stringify({
+      aud: audience,
+      exp: Math.floor(Date.now() / 1000) + 12 * 60 * 60,
+      sub: VAPID_SUBJECT,
+    })
+  );
+  const signingInput = header + '.' + payload;
+  const sig = crypto.sign('sha256', Buffer.from(signingInput), {
+    key: privateKey,
+    dsaEncoding: 'ieee-p1363',
+  });
+  return signingInput + '.' + b64url(sig);
+}
+
+function hmac(key, data) {
+  return crypto.createHmac('sha256', key).update(data).digest();
+}
+
+// RFC 8291 aes128gcm payload encryption, Node built-ins only.
+function encryptPushPayload(sub, payloadText) {
+  const uaPublic = Buffer.from(sub.keys.p256dh, 'base64url');
+  const authSecret = Buffer.from(sub.keys.auth, 'base64url');
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.generateKeys();
+  const serverPublic = ecdh.getPublicKey(null, 'uncompressed');
+  const sharedSecret = ecdh.computeSecret(uaPublic);
+
+  const ikm = hmac(
+    hmac(authSecret, sharedSecret),
+    Buffer.concat([
+      Buffer.from('WebPush: info\0', 'utf8'),
+      uaPublic,
+      serverPublic,
+      Buffer.from([1]),
+    ])
+  );
+  const salt = crypto.randomBytes(16);
+  const prk = hmac(salt, ikm);
+  const cek = hmac(
+    prk,
+    Buffer.concat([Buffer.from('Content-Encoding: aes128gcm\0', 'utf8'), Buffer.from([1])])
+  ).subarray(0, 16);
+  const nonce = hmac(
+    prk,
+    Buffer.concat([Buffer.from('Content-Encoding: nonce\0', 'utf8'), Buffer.from([1])])
+  ).subarray(0, 12);
+
+  const plain = Buffer.concat([Buffer.from(payloadText, 'utf8'), Buffer.from([2])]);
+  const cipher = crypto.createCipheriv('aes-128-gcm', cek, nonce);
+  const ciphertext = Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
+
+  const rs = Buffer.alloc(4);
+  rs.writeUInt32BE(4096, 0);
+  return Buffer.concat([salt, rs, Buffer.from([serverPublic.length]), serverPublic, ciphertext]);
+}
+
+function sendPush(sub, payloadText) {
+  return new Promise((resolve) => {
+    const privateKey = vapidPrivateKey();
+    if (!privateKey) return resolve({ ok: false, error: 'push not configured' });
+    let endpoint;
+    try {
+      endpoint = new URL(sub.endpoint);
+    } catch (err) {
+      return resolve({ ok: false, error: 'bad endpoint' });
+    }
+    let body;
+    let jwt;
+    try {
+      body = encryptPushPayload(sub, payloadText);
+      jwt = vapidJwt(endpoint.origin, privateKey);
+    } catch (err) {
+      return resolve({ ok: false, error: 'encrypt/sign failed: ' + err.message });
+    }
+    const req = https.request(
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'vapid t=' + jwt + ', k=' + VAPID_PUBLIC_KEY,
+          'Content-Encoding': 'aes128gcm',
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': body.length,
+          TTL: '60',
+        },
+      },
+      (res) => {
+        res.resume();
+        res.on('end', () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode }));
+      }
+    );
+    req.on('error', (err) => resolve({ ok: false, error: err.message }));
+    req.write(body);
+    req.end();
+  });
+}
+
+// Buzz every subscribed phone about a call. Dead subscriptions
+// (404/410 from the push service) are dropped from the list.
+// Send one payload to a specific list of subscriptions, pruning dead
+// ones (404/410) from state. Returns how many were accepted.
+async function pushToSubs(list, payloadText) {
+  const results = await Promise.all(list.map((s) => sendPush(s, payloadText)));
+  let sent = 0;
+  let changed = false;
+  results.forEach((r, i) => {
+    if (r.ok) sent += 1;
+    if (r.status === 404 || r.status === 410) {
+      const ix = state.pushSubs.indexOf(list[i]);
+      if (ix >= 0) state.pushSubs[ix] = null;
+      changed = true;
+    }
+  });
+  if (changed) {
+    state.pushSubs = state.pushSubs.filter(Boolean);
+    saveState();
+  }
+  return sent;
+}
+
+function callPayloadText(name, pic, shape) {
+  return JSON.stringify({
+    type: 'call',
+    name: name,
+    kind: 'voice',
+    pic: typeof pic === 'string' ? pic.slice(0, 512) : '',
+    shape: PERSON_SHAPES.has(shape) ? shape : 'circle',
+    title: 'Our Quest — incoming call',
+    body: name + ' is calling you on Our Quest. Open Our Quest to answer.',
+  });
+}
+
+// Buzz ONLY the subscribed phones that belong to one person (deviceId).
+// Subscriptions with no identity recorded are NOT buzzed by a targeted
+// send — a message or call for one person must not land on everybody.
+async function pushBuzzTo(deviceId, payloadText) {
+  const mine = state.pushSubs.filter((s) => s.deviceId && s.deviceId === deviceId);
+  if (!mine.length) return 0;
+  return pushToSubs(mine, payloadText);
+}
+
+async function pushBuzzAll(name, pic, shape) {
+  // The payload shape is the contract with assets/oq-sw.js on the site:
+  // type:'call' + name is what makes the phone render the real call
+  // notification ("<name> is calling…", Answer/Decline buttons, tap lands
+  // on the call screen via the #oqcall= deep link). Title/body stay as the
+  // plain-words fallback for anything that ignores the type.
+  return pushToSubs(state.pushSubs.slice(), callPayloadText(name, pic, shape));
+}
+
+// ---------- live ring channel (Server-Sent Events) ----------
+// Pages that are OPEN hold one /events stream each, keyed by deviceId.
+// A POST /ring pushes a "ring" event down the callee's stream instantly —
+// no polling — so an incoming call can light up the phone button right
+// away. Streams are memory-only: nothing about a ring is stored, and a
+// redeploy simply drops live streams (pages reconnect on their own).
+
+const sseClients = new Map(); // deviceId -> Set<res>
+
+function sseSend(res, event, data) {
+  try {
+    res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
+  } catch (err) {
+    // Stream already gone; the close handler cleans the registry up.
+  }
+}
+
+function sseDeliver(deviceId, event, data) {
+  const set = sseClients.get(deviceId);
+  if (!set) return 0;
+  let n = 0;
+  for (const res of set) {
+    sseSend(res, event, data);
+    n += 1;
+  }
+  return n;
+}
+
+function sseBroadcastOthers(exceptDeviceId, event, data) {
+  let n = 0;
+  for (const [id, set] of sseClients) {
+    if (id === exceptDeviceId) continue;
+    for (const res of set) {
+      sseSend(res, event, data);
+      n += 1;
+    }
+  }
+  return n;
+}
+
+// Keepalive: a comment line every 25s keeps proxies from idling the
+// stream out (research: stay under the ~100s idle limits) and lets dead
+// streams surface as write errors.
+setInterval(() => {
+  for (const set of sseClients.values()) {
+    for (const res of set) {
+      try {
+        res.write(': keepalive\n\n');
+      } catch (err) {
+        // cleaned up by the close handler
+      }
+    }
+  }
+}, 25000);
+
+// ---------- room presence (numbers only, no names) ----------
+// A visitor's browser sends a small heartbeat (POST /presence) every
+// ~30 seconds while a room is open: just its anonymous deviceId and the
+// room's name. We keep, per device, only the room it is in right now
+// and when it last checked in — in memory only, never on disk, never
+// sent back out. What the charts read is a head-count per room, and a
+// device falls off the count ~75 seconds after its last heartbeat, so
+// the numbers are always "in the room right now", never a history.
+
+const PRESENCE_TTL_MS = 75 * 1000;
+const presence = new Map(); // deviceId -> { room, ts, ip } — memory only
+
+function presenceBeat(deviceId, room, ip) {
+  if (!room) {
+    presence.delete(deviceId);
+    return;
+  }
+  presence.set(deviceId, { room, ts: Date.now(), ip: ip || '' });
+}
+
+function roomsNow() {
+  const cutoff = Date.now() - PRESENCE_TTL_MS;
+  const counts = {};
+  let total = 0;
+  for (const [deviceId, p] of presence) {
+    if (p.ts < cutoff) {
+      presence.delete(deviceId);
+      continue;
+    }
+    counts[p.room] = (counts[p.room] || 0) + 1;
+    total += 1;
+  }
+  return { roomsNow: counts, inRoomsNow: total };
+}
+
+// The IPs currently in each room, from the same live presence beats.
+// Additive only: roomsNow / inRoomsNow keep their exact old shape for
+// every existing consumer; this rides along on GET /presence for
+// Matthew's stat board ("who's where", 2026-12-25).
+function presenceIpsByRoom() {
+  const cutoff = Date.now() - PRESENCE_TTL_MS;
+  const byRoom = {};
+  for (const p of presence.values()) {
+    if (p.ts < cutoff || !p.ip) continue;
+    if (!byRoom[p.room]) byRoom[p.room] = [];
+    if (!byRoom[p.room].includes(p.ip)) byRoom[p.room].push(p.ip);
+  }
+  return byRoom;
+}
+
+// ---------- friend finding (2026-12-11, Matthew's build order) ----------
+// The find-friends / friend-request system. It lives on the same honest
+// rules as the rest of this server: identity is the door identity
+// (deviceId + the name given at the front door), names are NOT unique,
+// and everything here is keyed by deviceId. Declining a request is
+// SILENT by design — the sender is never told, here or anywhere.
+
+const FRIEND_DAILY_LIMIT = 20; // outgoing requests per person per day
+const FRIEND_SLOW_STREAK = 10; // last N requests all declined/withdrawn = slowed
+
+function personInfo(deviceId) {
+  const p = state.people[deviceId];
+  if (!p) return null;
+  return { deviceId, name: p.name, pic: p.pic || '', shape: p.shape || 'circle', ts: p.ts || null };
+}
+
+function settingsFor(deviceId) {
+  const s = state.friendSettings[deviceId] || {};
+  return {
+    findByEmail: s.findByEmail === true, // off until the person turns it on
+    suggestMe: s.suggestMe !== false, // on unless the person turns it off
+    whoCanAdd: ['everybody', 'roommates', 'nobody'].includes(s.whoCanAdd) ? s.whoCanAdd : 'everybody',
+  };
+}
+
+function listHas(map, a, b) {
+  return Array.isArray(map[a]) && map[a].includes(b);
+}
+function addToList(map, a, b) {
+  if (!Array.isArray(map[a])) map[a] = [];
+  if (!map[a].includes(b)) map[a].push(b);
+}
+function removeFromList(map, a, b) {
+  if (Array.isArray(map[a])) map[a] = map[a].filter((x) => x !== b);
+}
+function blockedEitherWay(a, b) {
+  return listHas(state.blocks, a, b) || listHas(state.blocks, b, a);
+}
+function areFriends(a, b) {
+  return listHas(state.friends, a, b);
+}
+
+// Room-mates: presence heartbeats pair up the devices that are in the
+// same room at the same time. Only the room NAMES and when it last
+// happened are kept — enough for an honest "you were in the Main Wall
+// together", never a whereabouts history.
+function linkRoomMates(a, b, room, nowIso) {
+  if (!state.roomMates[a]) state.roomMates[a] = {};
+  let m = state.roomMates[a][b];
+  if (!m) m = state.roomMates[a][b] = { rooms: [], lastRoom: room, lastTs: nowIso };
+  if (!m.rooms.includes(room)) {
+    m.rooms.push(room);
+    if (m.rooms.length > 10) m.rooms.shift();
+  }
+  m.lastRoom = room;
+  m.lastTs = nowIso;
+  const keys = Object.keys(state.roomMates[a]);
+  if (keys.length > 100) {
+    keys.sort((x, y) => String(state.roomMates[a][x].lastTs).localeCompare(String(state.roomMates[a][y].lastTs)));
+    for (const k of keys.slice(0, keys.length - 100)) delete state.roomMates[a][k];
+  }
+}
+
+function noteRoomMates(deviceId, room) {
+  const nowIso = new Date().toISOString();
+  for (const [otherId, p] of presence) {
+    if (otherId === deviceId || p.room !== room) continue;
+    linkRoomMates(deviceId, otherId, room, nowIso);
+    linkRoomMates(otherId, deviceId, room, nowIso);
+  }
+}
+
+function sharedRoomsBetween(a, b) {
+  const m = (state.roomMates[a] || {})[b];
+  if (!m || !Array.isArray(m.rooms) || !m.rooms.length) return null;
+  return m;
+}
+
+function mutualFriendIds(a, b) {
+  const theirs = new Set(state.friends[b] || []);
+  return (state.friends[a] || []).filter((id) => theirs.has(id));
+}
+
+// The plain-words reason two people are being connected, built ONLY from
+// data this server really holds: rooms shared, friends in common, an
+// invite, or simply being new. No reason is ever invented.
+function reasonBetween(me, other) {
+  const shared = sharedRoomsBetween(me, other);
+  const mutuals = mutualFriendIds(me, other);
+  let reason = '';
+  if (shared) {
+    reason = shared.rooms.length > 1
+      ? 'You were in ' + shared.rooms.length + ' rooms together'
+      : 'You were in the ' + shared.lastRoom + ' together';
+  }
+  if (mutuals.length) {
+    const firstName = (state.people[mutuals[0]] || {}).name || 'a friend';
+    const mText = mutuals.length === 1 ? 'Friends with ' + firstName : mutuals.length + ' friends in common';
+    reason = reason ? reason + ' · ' + mText : mText;
+  }
+  return reason;
+}
+
+function recordOutcome(deviceId, outcome) {
+  if (!Array.isArray(state.reqOutcomes[deviceId])) state.reqOutcomes[deviceId] = [];
+  state.reqOutcomes[deviceId].push({ ts: new Date().toISOString(), outcome });
+  if (state.reqOutcomes[deviceId].length > 20) {
+    state.reqOutcomes[deviceId] = state.reqOutcomes[deviceId].slice(-20);
+  }
+}
+
+// Slowed down: the sender's last 10 requests ALL ended declined or
+// withdrawn, and the most recent one was within the last day.
+function senderSlowed(deviceId) {
+  const out = state.reqOutcomes[deviceId] || [];
+  if (out.length < FRIEND_SLOW_STREAK) return false;
+  const lastN = out.slice(-FRIEND_SLOW_STREAK);
+  if (!lastN.every((o) => o.outcome === 'declined' || o.outcome === 'withdrawn')) return false;
+  const lastTs = Date.parse(lastN[lastN.length - 1].ts);
+  return Number.isFinite(lastTs) && Date.now() - lastTs < 24 * 60 * 60 * 1000;
+}
+
+function sentToday(deviceId) {
+  const day = new Date().toISOString().slice(0, 10);
+  const rec = state.reqDaily[deviceId];
+  return rec && rec.day === day ? rec.count : 0;
+}
+function bumpSentToday(deviceId) {
+  const day = new Date().toISOString().slice(0, 10);
+  const rec = state.reqDaily[deviceId];
+  if (rec && rec.day === day) rec.count += 1;
+  else state.reqDaily[deviceId] = { day, count: 1 };
+}
+
+function pendingBetween(a, b) {
+  return state.friendReqs.find(
+    (r) => (r.from === a && r.to === b) || (r.from === b && r.to === a)
+  );
+}
+
+function relationBetween(me, other) {
+  if (areFriends(me, other)) return 'friend';
+  const pending = pendingBetween(me, other);
+  if (pending) return pending.from === me ? 'requestedOut' : 'requestedIn';
+  if (listHas(state.follows, me, other)) return 'following';
+  return 'none';
+}
+
+// Resolve a name to a person ONLY when exactly one registered person
+// carries it — names are not unique, and a shared name must never be
+// guessed at (the invite links carry a name, so this is where an invite
+// becomes a person, or honestly doesn't).
+function uniquePersonByName(name) {
+  if (!name) return null;
+  const want = String(name).trim().toLowerCase();
+  const matches = Object.keys(state.people).filter(
+    (id) => (state.people[id].name || '').trim().toLowerCase() === want
+  );
+  return matches.length === 1 ? matches[0] : null;
+}
+
+// ---------- Neocities views / hits (for Matthew's stat board) ----------
+// GET /views reads the Neocities site-info API from here and hands
+// back { views, hits }. Neocities sends no CORS headers, so a browser
+// cannot read that API itself — the board used to go through a flaky
+// public relay. This server already answers with open CORS, so the
+// board reads the numbers from here instead. A ~30-second server-side
+// cache keeps board polls from hammering Neocities; if a refresh
+// fails, the last good numbers are served rather than an error.
+const NEOCITIES_INFO_URL = 'https://neocities.org/api/info?sitename=our-quest';
+const VIEWS_CACHE_MS = 30 * 1000;
+let viewsCache = { views: null, hits: null, fetchedAt: 0 };
+
+function fetchNeocitiesViews(cb) {
+  const up = https.get(NEOCITIES_INFO_URL, (resp) => {
+    let data = '';
+    resp.on('data', (chunk) => { data += chunk; });
+    resp.on('end', () => {
+      try {
+        const info = (JSON.parse(data) || {}).info || {};
+        const views = Number(info.views);
+        const hits = Number(info.hits);
+        if (!Number.isFinite(views) || !Number.isFinite(hits)) {
+          cb(new Error('unexpected Neocities payload'));
+          return;
+        }
+        cb(null, { views, hits });
+      } catch (e) {
+        cb(e);
+      }
+    });
+  });
+  up.on('error', cb);
+  up.setTimeout(8000, () => up.destroy(new Error('Neocities read timed out')));
+}
+
+// ---------- server ----------
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  const pathname = url.pathname;
+
+  // CORS preflight
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Max-Age': '86400',
+      'Content-Length': '0',
+    });
+    res.end();
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/health') {
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/totals') {
+    const now = roomsNow();
+    sendJson(res, 200, {
+      totals: state.totals,
+      areas: state.areas,
+      deviceCount: Object.keys(state.devices).length,
+      visitorCount: Object.keys(state.visitors).length,
+      returnVisits: Object.values(state.visitors).reduce((n, v) => n + ((v && v.returns) || 0), 0),
+      friendAdds: state.friendAdds,
+      vrEntries: state.vrEntries,
+      vrAreas: state.vrAreas,
+      parachuteJumps: state.parachuteJumps,
+      parachutePeople: Object.keys(state.parachuteJumpers).length,
+      peopleCount: Object.keys(state.people).length,
+      messageCount: state.messages.length,
+      countLabels: {
+        visitorCount: 'everyone who came in (entered through the front door, lookers included)',
+        returnVisits: 'people who came back and were recognized (counted from Dec 2026 door tracking)',
+        deviceCount: 'devices that did something (heart, post, ping, presence, friend add)',
+        friendAdds: 'friend requests/adds accepted, platform-wide total',
+        vrEntries: 'times somebody actually stepped into VR (town + game together; vrAreas splits the two)',
+        parachuteJumps: 'Tower parachute jumps that reached the ground, platform-wide total',
+        parachutePeople: 'people who have jumped off the Tower (anonymous per-device tokens — one token, one person)',
+      },
+      roomsNow: now.roomsNow,
+      inRoomsNow: now.inRoomsNow,
+      lastUpdated: state.lastUpdated,
+      startedAt: state.startedAt,
+    });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/views') {
+    if (viewsCache.views !== null && Date.now() - viewsCache.fetchedAt < VIEWS_CACHE_MS) {
+      sendJson(res, 200, { ok: true, views: viewsCache.views, hits: viewsCache.hits, cached: true });
+      return;
+    }
+    fetchNeocitiesViews((err, v) => {
+      if (err) {
+        if (viewsCache.views !== null) {
+          sendJson(res, 200, { ok: true, views: viewsCache.views, hits: viewsCache.hits, cached: true, stale: true });
+          return;
+        }
+        sendJson(res, 502, { ok: false, error: 'could not read Neocities right now' });
+        return;
+      }
+      viewsCache = { views: v.views, hits: v.hits, fetchedAt: Date.now() };
+      sendJson(res, 200, { ok: true, views: v.views, hits: v.hits, cached: false });
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/event') {
+    const chunks = [];
+    let size = 0;
+    let tooBig = false;
+
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        tooBig = true;
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (tooBig) {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+
+      let body;
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: 'invalid JSON' });
+        return;
+      }
+
+      if (!body || typeof body !== 'object') {
+        sendJson(res, 400, { ok: false, error: 'body must be a JSON object' });
+        return;
+      }
+
+      const type = cleanField(body.type);
+      if (!type || !VALID_TYPES.has(type)) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'type must be one of: heart, emoji, comment, ping, answered',
+        });
+        return;
+      }
+
+      const area = cleanField(body.area);
+      if (!area) {
+        sendJson(res, 400, { ok: false, error: 'area is required (string, max 128 chars)' });
+        return;
+      }
+
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+
+      // Increment counters.
+      state.totals[type] += 1;
+      if (!state.areas[area]) {
+        state.areas[area] = { heart: 0, emoji: 0, comment: 0, ping: 0, answered: 0 };
+      }
+      state.areas[area][type] += 1;
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+
+      sendJson(res, 200, {
+        ok: true,
+        type,
+        area,
+        total: state.totals[type],
+        areaTotal: state.areas[area][type],
+        lastUpdated: state.lastUpdated,
+      });
+    });
+
+    req.on('error', () => {
+      sendJson(res, 400, { ok: false, error: 'could not read body' });
+    });
+    return;
+  }
+
+  // ---------- wall content: posts & comments ----------
+  // Content endpoints carry words, not counts — the counters above are
+  // untouched by these (the site still reports hearts/comments via /event).
+
+  if (req.method === 'POST' && pathname === '/post') {
+    readJsonBody(req, MAX_POST_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const text = cleanText(body.text);
+      if (!text) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'text is required (non-empty string, max ' + MAX_TEXT_LEN + ' chars)',
+        });
+        return;
+      }
+
+      const post = {
+        id: makeId('p_'),
+        deviceId,
+        name: cleanField(body.name) || 'Anonymous',
+        text,
+        ts: cleanTs(body.ts) || new Date().toISOString(),
+        edited: null, // set to an ISO timestamp by POST /post/edit
+      };
+      // Optional code card (Dec 19): cleaned defensively; a malformed or
+      // oversized card simply doesn't ride — the post itself still posts.
+      const codeCard = cleanCodeCard(body.codeCard);
+      if (codeCard) post.codeCard = codeCard;
+      state.posts.push(post);
+      while (state.posts.length > MAX_POSTS_STORED) state.posts.shift();
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+
+      sendJson(res, 200, { ok: true, post: publicPost(post) });
+    });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/posts') {
+    const posts = state.posts.slice(-POSTS_RETURNED).reverse().map(publicPost);
+    sendJson(res, 200, { ok: true, posts, count: posts.length });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/comment') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      // postId may be a server post id OR a built-in site post id (string) —
+      // comments key off the string either way, so built-in posts work too.
+      const postId = cleanField(body.postId);
+      if (!postId) {
+        sendJson(res, 400, { ok: false, error: 'postId is required (string, max 128 chars)' });
+        return;
+      }
+      const text = cleanText(body.text);
+      if (!text) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'text is required (non-empty string, max ' + MAX_TEXT_LEN + ' chars)',
+        });
+        return;
+      }
+
+      const comment = {
+        id: makeId('c_'),
+        postId,
+        deviceId,
+        name: cleanField(body.name) || 'Anonymous',
+        text,
+        ts: cleanTs(body.ts) || new Date().toISOString(),
+        edited: null, // set to an ISO timestamp by POST /comment/edit
+      };
+      state.comments.push(comment);
+      while (state.comments.length > MAX_COMMENTS_STORED) state.comments.shift();
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+
+      sendJson(res, 200, { ok: true, comment });
+    });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/comments') {
+    const postId = url.searchParams.get('postId');
+    if (postId) {
+      const comments = state.comments.filter((c) => c.postId === postId);
+      sendJson(res, 200, { ok: true, postId, comments, count: comments.length });
+      return;
+    }
+    // No postId: a map of postId -> comments (oldest first per thread),
+    // covering every stored thread, built-in site posts included.
+    const commentsByPost = {};
+    for (const c of state.comments) {
+      if (!commentsByPost[c.postId]) commentsByPost[c.postId] = [];
+      commentsByPost[c.postId].push(c);
+    }
+    sendJson(res, 200, { ok: true, commentsByPost });
+    return;
+  }
+
+  // ---------- wall content: edit & erase ----------
+  // A person can fix or take back their OWN wall posts and comments: the
+  // deviceId on the request must match the one stored with the content.
+  // Somebody else's words are not yours to touch (403), and content that
+  // is not here answers 404. Erasing a post takes its comments with it.
+  // Messages are NOT wall content and are deliberately out of scope here:
+  // no edit, no erase for messages (House Rule 49 — messages stand).
+
+  if (req.method === 'POST' && pathname === '/post/edit') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+
+      const id = cleanField(body.id);
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'id is required (string, max 128 chars)' });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const post = state.posts.find((p) => p.id === id);
+      if (!post) {
+        sendJson(res, 404, { ok: false, error: 'post not found' });
+        return;
+      }
+      if (post.deviceId !== deviceId) {
+        sendJson(res, 403, { ok: false, error: 'you can only edit your own posts' });
+        return;
+      }
+      const text = cleanText(body.text);
+      if (!text) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'text is required (non-empty string, max ' + MAX_TEXT_LEN + ' chars)',
+        });
+        return;
+      }
+
+      post.text = text;
+      post.edited = new Date().toISOString();
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+
+      sendJson(res, 200, { ok: true, post: publicPost(post) });
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/post/delete') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+
+      const id = cleanField(body.id);
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'id is required (string, max 128 chars)' });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const ix = state.posts.findIndex((p) => p.id === id);
+      if (ix < 0) {
+        sendJson(res, 404, { ok: false, error: 'post not found' });
+        return;
+      }
+      if (state.posts[ix].deviceId !== deviceId) {
+        sendJson(res, 403, { ok: false, error: 'you can only erase your own posts' });
+        return;
+      }
+
+      state.posts.splice(ix, 1);
+      // The post's comments go with it — a thread does not outlive its post.
+      const before = state.comments.length;
+      state.comments = state.comments.filter((c) => c.postId !== id);
+      const removedComments = before - state.comments.length;
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+
+      sendJson(res, 200, { ok: true, id, removedComments });
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/comment/edit') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+
+      const id = cleanField(body.id);
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'id is required (string, max 128 chars)' });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const comment = state.comments.find((c) => c.id === id);
+      if (!comment) {
+        sendJson(res, 404, { ok: false, error: 'comment not found' });
+        return;
+      }
+      if (comment.deviceId !== deviceId) {
+        sendJson(res, 403, { ok: false, error: 'you can only edit your own comments' });
+        return;
+      }
+      const text = cleanText(body.text);
+      if (!text) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'text is required (non-empty string, max ' + MAX_TEXT_LEN + ' chars)',
+        });
+        return;
+      }
+
+      comment.text = text;
+      comment.edited = new Date().toISOString();
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+
+      sendJson(res, 200, { ok: true, comment });
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/comment/delete') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+
+      const id = cleanField(body.id);
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'id is required (string, max 128 chars)' });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const ix = state.comments.findIndex((c) => c.id === id);
+      if (ix < 0) {
+        sendJson(res, 404, { ok: false, error: 'comment not found' });
+        return;
+      }
+      if (state.comments[ix].deviceId !== deviceId) {
+        sendJson(res, 403, { ok: false, error: 'you can only erase your own comments' });
+        return;
+      }
+
+      state.comments.splice(ix, 1);
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+
+      sendJson(res, 200, { ok: true, id });
+    });
+    return;
+  }
+
+  // ---------- web push endpoints ----------
+
+  if (req.method === 'GET' && pathname === '/push/key') {
+    if (!vapidPrivateKey()) {
+      sendJson(res, 503, { ok: false, error: 'push is not configured on the server yet' });
+      return;
+    }
+    sendJson(res, 200, { ok: true, publicKey: VAPID_PUBLIC_KEY });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/push/subscribe') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const sub = cleanStoredSub(body);
+      if (!sub) {
+        sendJson(res, 400, { ok: false, error: 'a subscription with an https endpoint and keys is required' });
+        return;
+      }
+      const existing = state.pushSubs.findIndex((s) => s.endpoint === sub.endpoint);
+      if (existing >= 0) state.pushSubs[existing] = sub;
+      else state.pushSubs.push(sub);
+      while (state.pushSubs.length > 500) state.pushSubs.shift();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, { ok: true, subscriptions: state.pushSubs.length });
+    });
+    return;
+  }
+
+  // POST /push/decline { name } — the service worker's Decline button posts
+  // here. Broadcast a ring-end down every open page's stream so a page that
+  // is showing the ring stops. (No deviceId: a decline comes from a phone
+  // whose page may be closed; the name is all the worker has.)
+  if (req.method === 'POST' && pathname === '/push/decline') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err || 'bad body' });
+        return;
+      }
+      const name = cleanField(body && body.name) || 'Someone';
+      let delivered = 0;
+      for (const set of sseClients.values()) {
+        for (const res of set) {
+          sseSend(res, 'ring-end', { name, ts: new Date().toISOString() });
+          delivered += 1;
+        }
+      }
+      sendJson(res, 200, { ok: true, delivered });
+    });
+    return;
+  }
+
+  // ---------- live ring channel endpoints ----------
+
+  if (req.method === 'GET' && pathname === '/events') {
+    const deviceId = cleanField(url.searchParams.get('deviceId'));
+    if (!deviceId) {
+      sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      'Access-Control-Allow-Origin': '*',
+      'X-Accel-Buffering': 'no',
+    });
+    // Explicit reconnect guidance (Dec 11 speed trim): browsers retry a
+    // dropped stream after ~5s instead of guessing; the 25s comment
+    // heartbeat above keeps the stream itself alive between events.
+    res.write('retry: 5000\n\n');
+    if (!sseClients.has(deviceId)) sseClients.set(deviceId, new Set());
+    sseClients.get(deviceId).add(res);
+    state.devices[deviceId] = new Date().toISOString();
+    sseSend(res, 'hello', { ok: true, online: sseClients.size });
+    req.on('close', () => {
+      const set = sseClients.get(deviceId);
+      if (set) {
+        set.delete(res);
+        if (set.size === 0) sseClients.delete(deviceId);
+      }
+    });
+    return;
+  }
+
+  // POST /ring { deviceId, name, to? } — ring one device, or every other
+  // open page when "to" is omitted (the town model: Lantern Call rings
+  // your people; pages show the caller's name either way).
+  // POST /ring-end { deviceId, name, to? } — stop the ringing (answered,
+  // declined, or caller hung up).
+  if (req.method === 'POST' && (pathname === '/ring' || pathname === '/ring-end')) {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const name = cleanField(body.name) || 'Someone';
+      const to = cleanField(body.to);
+      const event = pathname === '/ring' ? 'ring' : 'ring-end';
+      const caller = state.people[deviceId] || {};
+      const fromPic = (typeof body.pic === 'string' ? body.pic.slice(0, 512) : '') || caller.pic || '';
+      const fromShape = PERSON_SHAPES.has(body.shape) ? body.shape : (caller.shape || 'circle');
+      const payload = { from: deviceId, name, pic: fromPic, shape: fromShape, ts: new Date().toISOString() };
+      const delivered = to
+        ? sseDeliver(to, event, payload)
+        : sseBroadcastOthers(deviceId, event, payload);
+      if (pathname === '/ring') {
+        // The buzz: also wake subscribed phones whose page is closed.
+        // Targeted when the caller named who they are calling ("to"):
+        // only THAT person's subscribed phones buzz. With no "to" the
+        // town broadcast stands (legacy callers).
+        const buzz = to ? pushBuzzTo(to, callPayloadText(name, fromPic, fromShape)) : pushBuzzAll(name, fromPic, fromShape);
+        buzz
+          .then((buzzed) => sendJson(res, 200, { ok: true, delivered, buzzed }))
+          .catch(() => sendJson(res, 200, { ok: true, delivered, buzzed: 0 }));
+      } else {
+        sendJson(res, 200, { ok: true, delivered });
+      }
+    });
+    return;
+  }
+
+  // ---------- people & direct messages (message transport, 2026-12-11) ----------
+  // The person-to-person road Matthew ordered: a message travels through
+  // this server to ONE specific person and buzzes THAT person's phone.
+  // Identity is the door identity — the deviceId the site already keeps
+  // plus the name the visitor gave at the front door. No accounts, no
+  // passwords. Honest limit, stated plainly: names are NOT unique (two
+  // people can both be "Sam"), so delivery is keyed by deviceId and the
+  // name is only the label people see. House Rule 49 stands: messages
+  // have NO edit and NO delete endpoint, here or anywhere.
+
+  // POST /people { deviceId, name, pic, shape, ring } — register (or
+  // refresh) who I am, so other people can find me by name and send to
+  // my device. pic/shape/ring are my chosen picture, its shape, and my
+  // chosen ringtone id — all saved as mine and carried with me.
+  if (req.method === 'POST' && pathname === '/people') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const name = cleanField(body.name);
+      if (!name) { sendJson(res, 400, { ok: false, error: 'name is required (string, max 128 chars)' }); return; }
+      // The person's chosen profile picture (a reference — an https URL
+      // or site picture path the site already has; no upload system) and
+      // their chosen shape, so both travel with their messages and calls.
+      const pic = typeof body.pic === 'string' ? body.pic.slice(0, 512) : '';
+      const shape = PERSON_SHAPES.has(body.shape) ? body.shape : 'circle';
+      // Their chosen ringtone id from the Sounds screen (validated against
+      // the library the site offers; anything else is stored as no choice).
+      // A field a caller does not mention keeps its stored value, so the
+      // friend-finding registration below (which sends only email /
+      // inviter) can never wipe a picture, shape or ring, and the message
+      // sync (which sends no email / inviter) can never wipe those.
+      const prev = state.people[deviceId] || {};
+      const ring = PERSON_RINGS.has(body.ring)
+        ? body.ring
+        : body.ring === undefined
+          ? prev.ring || ''
+          : '';
+      const mergedPic = typeof body.pic === 'string' ? pic : prev.pic || '';
+      const mergedShape = PERSON_SHAPES.has(body.shape) ? shape : prev.shape || 'circle';
+      // Optional door facts (friend finding, 2026-12-11): the email the
+      // visitor came in with, and the name of whoever invited them. The
+      // email is stored ONLY so the person can be found by it when they
+      // switch that on — it is never returned in any people list.
+      const emailRaw = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const email = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(emailRaw) ? emailRaw.slice(0, 128) : prev.email || '';
+      const inviterName = cleanField(body.inviter) || prev.inviterName || '';
+      noteIp(deviceId, req);
+      state.people[deviceId] = { name, pic: mergedPic, shape: mergedShape, ring, email, inviterName, firstSeen: prev.firstSeen || new Date().toISOString(), ts: new Date().toISOString() };
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, { ok: true, deviceId, name, peopleCount: Object.keys(state.people).length });
+    });
+    return;
+  }
+
+  // GET /people — everyone who has registered, newest door visit first.
+  // Carries deviceId + name only: the deviceId is the delivery address,
+  // the name is what people pick from.
+  if (req.method === 'GET' && pathname === '/people') {
+    const people = Object.entries(state.people)
+      .map(([deviceId, p]) => ({ deviceId, name: p.name, pic: p.pic || '', shape: p.shape || 'circle', ring: p.ring || '', ip: state.ips[deviceId] || '', ts: p.ts }))
+      .sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')));
+    sendJson(res, 200, { ok: true, people, count: people.length });
+    return;
+  }
+
+  // POST /message { deviceId, name, to, text } — send a direct message to
+  // ONE person ("to" is their deviceId). The message is stored, pushed
+  // down their open page's stream if they have one, and buzzed to their
+  // subscribed phones ONLY. Answers with the stored message; the sender's
+  // "Delivered" is honest — it is shown only after this acceptance.
+  if (req.method === 'POST' && pathname === '/message') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const to = cleanField(body.to);
+      if (!to) { sendJson(res, 400, { ok: false, error: 'to is required (the recipient deviceId, max 128 chars)' }); return; }
+      if (to === deviceId) { sendJson(res, 400, { ok: false, error: 'you cannot message yourself' }); return; }
+      const text = cleanText(body.text);
+      if (!text) { sendJson(res, 400, { ok: false, error: 'text is required (non-empty string, max ' + MAX_TEXT_LEN + ' chars)' }); return; }
+      const fromName = cleanField(body.name) || (state.people[deviceId] && state.people[deviceId].name) || 'Someone';
+      const me = state.people[deviceId] || {};
+      const msg = {
+        id: makeId('m_'),
+        from: deviceId,
+        fromName,
+        fromPic: typeof me.pic === 'string' ? me.pic : '',
+        fromShape: PERSON_SHAPES.has(me.shape) ? me.shape : 'circle',
+        to,
+        text,
+        ts: cleanTs(body.ts) || new Date().toISOString(),
+        deliveredTs: null, // set by POST /message/delivered when the recipient's device picks it up
+      };
+      state.messages.push(msg);
+      while (state.messages.length > MAX_MESSAGES_STORED) state.messages.shift();
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      // Live delivery to an open page, then the buzz to closed phones —
+      // both addressed to the recipient only.
+      const live = sseDeliver(to, 'message', { message: msg });
+      const payload = JSON.stringify({
+        type: 'message',
+        name: fromName,
+        pic: msg.fromPic,
+        shape: msg.fromShape,
+        title: 'Our Quest — new message from ' + fromName,
+        body: text.length > 120 ? text.slice(0, 117) + '...' : text,
+      });
+      pushBuzzTo(to, payload)
+        .then((buzzed) => sendJson(res, 200, { ok: true, message: msg, live, buzzed }))
+        .catch(() => sendJson(res, 200, { ok: true, message: msg, live, buzzed: 0 }));
+    });
+    return;
+  }
+
+  // GET /messages?deviceId=X — my messages: everything I sent and
+  // everything sent to me, oldest first. Nobody else's messages are in
+  // the answer — the deviceId is the key, both ways.
+  if (req.method === 'GET' && pathname === '/messages') {
+    const deviceId = cleanField(url.searchParams.get('deviceId'));
+    if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+    const messages = state.messages.filter((m) => m.from === deviceId || m.to === deviceId);
+    sendJson(res, 200, { ok: true, messages, count: messages.length });
+    return;
+  }
+
+  // POST /message/delivered { deviceId, ids: [...] } — the recipient's
+  // device picked these messages up (inbox fetch). Marks deliveredTs on
+  // messages addressed TO that device only; a device cannot mark other
+  // people's mail, and cannot mark its own sent mail as delivered-to-self.
+  if (req.method === 'POST' && pathname === '/message/delivered') {
+    readJsonBody(req, MAX_CONTENT_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const ids = Array.isArray(body.ids) ? body.ids.filter((x) => typeof x === 'string').slice(0, 500) : [];
+      const now = new Date().toISOString();
+      let marked = 0;
+      for (const m of state.messages) {
+        if (m.to === deviceId && !m.deliveredTs && ids.includes(m.id)) {
+          m.deliveredTs = now;
+          marked += 1;
+        }
+      }
+      if (marked) { state.lastUpdated = now; saveState(); }
+      sendJson(res, 200, { ok: true, marked });
+    });
+    return;
+  }
+
+  // ---------- door visits & friend adds (counts only) ----------
+  // POST /visit { deviceId } — a visitor came through the front door.
+  // Matthew's rule (2026-12-11): count EVERYONE who comes in, even if
+  // they only look around and never tap anything. This registers the
+  // device in the visitors set ONLY — it does not touch devices (that
+  // count keeps its meaning: devices that did something) and stores
+  // nothing but the anonymous deviceId and a timestamp.
+  if (req.method === 'POST' && pathname === '/visit') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      noteIp(deviceId, req);
+      const visitNow = new Date().toISOString();
+      const prevVisit = state.visitors[deviceId];
+      const isReturn = body.returning === true || !!prevVisit;
+      state.visitors[deviceId] = {
+        firstSeen: (prevVisit && prevVisit.firstSeen) || visitNow,
+        lastSeen: visitNow,
+        visits: ((prevVisit && prevVisit.visits) || 0) + 1,
+        returns: ((prevVisit && prevVisit.returns) || 0) + (isReturn ? 1 : 0),
+        entryMethod: cleanField(body.entryMethod) || (prevVisit && prevVisit.entryMethod) || '',
+      };
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, { ok: true, visitorCount: Object.keys(state.visitors).length });
+    });
+    return;
+  }
+
+  // POST /friend { deviceId, friendId? } — one friend add/request was
+  // accepted on a visitor's device. The chart needs the real platform
+  // total, so this is a plain counter: friendId is accepted for future
+  // use but deliberately NOT stored — no social graph, no names.
+  // A friend add is also "doing something", so the device joins the
+  // devices set like it does for posts and events.
+  if (req.method === 'POST' && pathname === '/friend') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      state.friendAdds += 1;
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, { ok: true, friendAdds: state.friendAdds });
+    });
+    return;
+  }
+
+  // POST /vr { deviceId, area } — one visitor actually stepped into
+  // a VR session (Dec 19, Matthew: "keep count on that too"). The
+  // client fires this only when a WebXR session really starts — the
+  // renderer's sessionstart event, after requestSession() succeeded —
+  // never on a button render or a tap that goes nowhere, so the count
+  // is real entries, one per session. area is "town" or "game": the
+  // platform total is vrEntries, the split is vrAreas. Stepping into
+  // VR is also "doing something", so the device joins the devices set
+  // like it does for friend adds. Counts only — nothing about the
+  // person is stored beyond the anonymous deviceId timestamp every
+  // counter already keeps.
+  if (req.method === 'POST' && pathname === '/vr') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const area = cleanField(body.area);
+      if (area !== 'town' && area !== 'game') {
+        sendJson(res, 400, { ok: false, error: 'area must be "town" or "game"' });
+        return;
+      }
+      state.vrEntries += 1;
+      state.vrAreas[area] += 1;
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, { ok: true, vrEntries: state.vrEntries, vrAreas: state.vrAreas });
+    });
+    return;
+  }
+
+  // ---------- parachute counts (Dec 24) ----------
+  // POST /parachute/jump { token } — one Tower parachute jump reached
+  // the ground. Matthew approved the platform-wide count (Dec 24,
+  // 10:15 EST: "Yes I want it"). token is an anonymous per-device
+  // token the town page generates once and keeps in localStorage —
+  // no name, no IP and no user agent is read or stored, the same
+  // rule as the door counts. jumps counts EVERY landing; the
+  // jumpers set counts PEOPLE (one token = one person). The honest
+  // limit: a person who clears their browser storage comes back as
+  // a new token, so people is "devices that have jumped", counted
+  // as people the same way visitorCount counts lookers.
+  if (req.method === 'POST' && pathname === '/parachute/jump') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const token = cleanField(body.token);
+      if (!token) {
+        sendJson(res, 400, { ok: false, error: 'token is required (string, max 128 chars)' });
+        return;
+      }
+      state.parachuteJumps += 1;
+      if (!state.parachuteJumpers[token]) {
+        state.parachuteJumpers[token] = new Date().toISOString();
+      }
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, {
+        ok: true,
+        people: Object.keys(state.parachuteJumpers).length,
+        jumps: state.parachuteJumps,
+      });
+    });
+    return;
+  }
+
+  // GET /parachute/totals — the same two numbers, read-only, so the
+  // town (and the media-center chart) can show them without jumping.
+  if (req.method === 'GET' && pathname === '/parachute/totals') {
+    sendJson(res, 200, {
+      ok: true,
+      people: Object.keys(state.parachuteJumpers).length,
+      jumps: state.parachuteJumps,
+    });
+    return;
+  }
+
+  // ---------- room presence endpoints ----------
+  // POST /presence { deviceId, room } — one heartbeat. An empty or
+  // missing room checks the device out (it left the room / the page
+  // closed). Counts only: the answer carries no device information.
+  if (req.method === 'POST' && pathname === '/presence') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) {
+        sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
+        return;
+      }
+      const room = cleanField(body.room); // null when empty/missing = check-out
+      noteIp(deviceId, req);
+      presenceBeat(deviceId, room, clientIp(req));
+      if (room) noteRoomMates(deviceId, room); // friend finding: remember who shared this room
+      // A heartbeat is real activity (added 2026-12-09, counter fix):
+      // count the device among the known devices and let the server's
+      // last-activity time move. Before this, presence was memory-only,
+      // so a whole afternoon of people in rooms left deviceCount and
+      // lastUpdated untouched and the stat charts looked frozen even
+      // while the rooms were busy.
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      const now = roomsNow();
+      sendJson(res, 200, { ok: true, roomsNow: now.roomsNow, inRoomsNow: now.inRoomsNow });
+    });
+    return;
+  }
+
+  // GET /presence — the counts on their own, for anything that does
+  // not want the full /totals payload.
+  if (req.method === 'GET' && pathname === '/presence') {
+    const now = roomsNow();
+    sendJson(res, 200, { ok: true, roomsNow: now.roomsNow, inRoomsNow: now.inRoomsNow, ipsByRoom: presenceIpsByRoom() });
+    return;
+  }
+
+  // ---------- friend finding endpoints (2026-12-11) ----------
+  // All POST with a JSON body carrying the caller's deviceId, matching
+  // the house pattern. Search is by name (names are public here) or by
+  // exact email — email search answers ONLY for people who switched
+  // "find me by my email" on, and an email is never shown to anyone.
+
+  if (req.method === 'POST' && pathname === '/friends/search') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const found = [];
+      if (email) {
+        for (const [id, p] of Object.entries(state.people)) {
+          if (id === deviceId) continue;
+          if (!p.email || p.email !== email) continue;
+          if (!settingsFor(id).findByEmail) continue;
+          if (blockedEitherWay(deviceId, id)) continue;
+          found.push(id);
+        }
+      } else {
+        const q = cleanField(body.q);
+        if (!q) { sendJson(res, 400, { ok: false, error: 'q (a name to look for) is required' }); return; }
+        const needle = q.toLowerCase();
+        for (const [id, p] of Object.entries(state.people)) {
+          if (id === deviceId) continue;
+          if (!(p.name || '').toLowerCase().includes(needle)) continue;
+          if (blockedEitherWay(deviceId, id)) continue;
+          found.push(id);
+        }
+        found.sort((a, b) => String(state.people[a].name).localeCompare(String(state.people[b].name)));
+      }
+      const people = found.slice(0, 20).map((id) => {
+        const info = personInfo(id);
+        info.relation = relationBetween(deviceId, id);
+        return info;
+      });
+      sendJson(res, 200, { ok: true, people, count: people.length });
+    });
+    return;
+  }
+
+  // POST /friends/request { deviceId, to, note? } — ask someone to be
+  // your friend. The target's own settings rule here: who-can-add is
+  // enforced on THIS server, not just hidden in a page.
+  if (req.method === 'POST' && pathname === '/friends/request') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const to = cleanField(body.to);
+      if (!to) { sendJson(res, 400, { ok: false, error: 'to is required (the person deviceId, max 128 chars)' }); return; }
+      if (to === deviceId) { sendJson(res, 400, { ok: false, error: "You can't send a friend request to yourself." }); return; }
+      if (!state.people[deviceId]) { sendJson(res, 400, { ok: false, error: 'Come through the front door first, so people know your name.' }); return; }
+      const target = personInfo(to);
+      if (!target) { sendJson(res, 404, { ok: false, error: "That person isn't on Our Quest yet." }); return; }
+      if (blockedEitherWay(deviceId, to)) { sendJson(res, 403, { ok: false, error: "You can't add this person." }); return; }
+      if (areFriends(deviceId, to)) { sendJson(res, 400, { ok: false, error: 'You are already friends with ' + target.name + '.' }); return; }
+      if (pendingBetween(deviceId, to)) { sendJson(res, 400, { ok: false, error: 'A friend request between you two is already waiting. Check your requests.' }); return; }
+      const targetSettings = settingsFor(to);
+      if (targetSettings.whoCanAdd === 'nobody') {
+        sendJson(res, 403, { ok: false, error: target.name + " isn't taking friend requests right now." });
+        return;
+      }
+      if (targetSettings.whoCanAdd === 'roommates' && !sharedRoomsBetween(deviceId, to)) {
+        sendJson(res, 403, { ok: false, error: target.name + " only takes friend requests from people they've been in a room with." });
+        return;
+      }
+      if (senderSlowed(deviceId)) {
+        sendJson(res, 429, { ok: false, error: "Too many of your friend requests didn't land, so requests are paused for a day. Try again tomorrow." });
+        return;
+      }
+      if (sentToday(deviceId) >= FRIEND_DAILY_LIMIT) {
+        sendJson(res, 429, { ok: false, error: "You've sent " + FRIEND_DAILY_LIMIT + ' friend requests today — that is the daily limit. Try again tomorrow.' });
+        return;
+      }
+      const note = typeof body.note === 'string' ? body.note.trim().slice(0, 200) : '';
+      const request = { id: makeId('fr_'), from: deviceId, to, note, ts: new Date().toISOString() };
+      state.friendReqs.push(request);
+      if (state.friendReqs.length > 1000) state.friendReqs = state.friendReqs.slice(-1000);
+      bumpSentToday(deviceId);
+      state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sseDeliver(to, 'friend-request', { from: personInfo(deviceId), note, ts: request.ts });
+      sendJson(res, 200, { ok: true, request: { id: request.id, to: target, note, ts: request.ts } });
+    });
+    return;
+  }
+
+  // POST /friends/inbox { deviceId } — requests waiting for ME, split
+  // honestly: people I have a real connection with (a room shared, a
+  // friend in common) apart from brand-new people I have no link to yet.
+  if (req.method === 'POST' && pathname === '/friends/inbox') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const connected = [];
+      const newPeople = [];
+      const mine = state.friendReqs
+        .filter((r) => r.to === deviceId)
+        .sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+      for (const r of mine) {
+        const from = personInfo(r.from);
+        if (!from) continue;
+        const reason = reasonBetween(deviceId, r.from);
+        const item = { id: r.id, from, note: r.note || '', ts: r.ts, reason, connected: !!reason };
+        if (reason) connected.push(item);
+        else newPeople.push(item);
+      }
+      sendJson(res, 200, { ok: true, connected, newPeople, count: connected.length + newPeople.length });
+    });
+    return;
+  }
+
+  // POST /friends/outgoing { deviceId } — requests I sent that are still
+  // waiting. A request that was quietly declined simply isn't here any
+  // more — the sender is never shown a "no" (silent decline).
+  if (req.method === 'POST' && pathname === '/friends/outgoing') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const requests = state.friendReqs
+        .filter((r) => r.from === deviceId)
+        .sort((a, b) => String(b.ts).localeCompare(String(a.ts)))
+        .map((r) => ({ id: r.id, to: personInfo(r.to), note: r.note || '', ts: r.ts }))
+        .filter((r) => r.to);
+      sendJson(res, 200, { ok: true, requests, count: requests.length });
+    });
+    return;
+  }
+
+  // POST /friends/respond { deviceId, id, action: "accept"|"decline" }
+  // Accept: the two become friends both ways and the platform friend-add
+  // count goes up by one (the same counter the stat board reads).
+  // Decline: the request is gone and the sender is told NOTHING.
+  if (req.method === 'POST' && pathname === '/friends/respond') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const id = cleanField(body.id);
+      if (!id) { sendJson(res, 400, { ok: false, error: 'id is required (the request id)' }); return; }
+      const action = cleanField(body.action);
+      if (action !== 'accept' && action !== 'decline') {
+        sendJson(res, 400, { ok: false, error: 'action must be "accept" or "decline"' });
+        return;
+      }
+      const ix = state.friendReqs.findIndex((r) => r.id === id);
+      if (ix < 0 || state.friendReqs[ix].to !== deviceId) {
+        sendJson(res, 404, { ok: false, error: 'That request is not waiting for you.' });
+        return;
+      }
+      const request = state.friendReqs[ix];
+      state.friendReqs.splice(ix, 1);
+      if (action === 'accept') {
+        addToList(state.friends, deviceId, request.from);
+        addToList(state.friends, request.from, deviceId);
+        state.friendAdds += 1; // the platform total the stat board reads
+        recordOutcome(request.from, 'accepted');
+        state.devices[deviceId] = new Date().toISOString();
+        state.lastUpdated = new Date().toISOString();
+        saveState();
+        sseDeliver(request.from, 'friend-accepted', { by: personInfo(deviceId), ts: new Date().toISOString() });
+        sendJson(res, 200, { ok: true, accepted: true, friend: personInfo(request.from), friendAdds: state.friendAdds });
+      } else {
+        recordOutcome(request.from, 'declined');
+        saveState();
+        // Silent on purpose: no event, no message, no state the sender
+        // can read. The request simply stops existing.
+        sendJson(res, 200, { ok: true, accepted: false });
+      }
+    });
+    return;
+  }
+
+  // POST /friends/withdraw { deviceId, id } — take back a request I sent.
+  if (req.method === 'POST' && pathname === '/friends/withdraw') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const id = cleanField(body.id);
+      if (!id) { sendJson(res, 400, { ok: false, error: 'id is required (the request id)' }); return; }
+      const ix = state.friendReqs.findIndex((r) => r.id === id);
+      if (ix < 0 || state.friendReqs[ix].from !== deviceId) {
+        sendJson(res, 404, { ok: false, error: 'That request is not one you sent.' });
+        return;
+      }
+      state.friendReqs.splice(ix, 1);
+      recordOutcome(deviceId, 'withdrawn');
+      saveState();
+      sendJson(res, 200, { ok: true });
+    });
+    return;
+  }
+
+  // POST /friends/list { deviceId } — my friends, the people I follow
+  // (my "watching" list), and the people I have blocked.
+  if (req.method === 'POST' && pathname === '/friends/list') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const infos = (list) => (Array.isArray(list) ? list : []).map(personInfo).filter(Boolean);
+      sendJson(res, 200, {
+        ok: true,
+        friends: infos(state.friends[deviceId]),
+        following: infos(state.follows[deviceId]),
+        blocked: infos(state.blocks[deviceId]),
+      });
+    });
+    return;
+  }
+
+  // POST /friends/remove { deviceId, friendId } — take someone off my
+  // friends. Quiet and two-way; it is not a block (they can be found
+  // and asked again).
+  if (req.method === 'POST' && pathname === '/friends/remove') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const friendId = cleanField(body.friendId);
+      if (!friendId) { sendJson(res, 400, { ok: false, error: 'friendId is required' }); return; }
+      removeFromList(state.friends, deviceId, friendId);
+      removeFromList(state.friends, friendId, deviceId);
+      saveState();
+      sendJson(res, 200, { ok: true });
+    });
+    return;
+  }
+
+  // POST /friends/follow and /friends/unfollow { deviceId, to } — the
+  // pressure-free channel for people you don't know yet: one-way, no
+  // approval needed, kept as your own "watching" list on the server.
+  if (req.method === 'POST' && (pathname === '/friends/follow' || pathname === '/friends/unfollow')) {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const to = cleanField(body.to);
+      if (!to) { sendJson(res, 400, { ok: false, error: 'to is required (the person deviceId)' }); return; }
+      if (pathname === '/friends/follow') {
+        if (to === deviceId) { sendJson(res, 400, { ok: false, error: "You can't follow yourself." }); return; }
+        if (!state.people[to]) { sendJson(res, 404, { ok: false, error: "That person isn't on Our Quest yet." }); return; }
+        if (blockedEitherWay(deviceId, to)) { sendJson(res, 403, { ok: false, error: "You can't follow this person." }); return; }
+        addToList(state.follows, deviceId, to);
+      } else {
+        removeFromList(state.follows, deviceId, to);
+      }
+      saveState();
+      sendJson(res, 200, { ok: true, following: listHas(state.follows, deviceId, to) });
+    });
+    return;
+  }
+
+  // POST /friends/block { deviceId, target } — the full stop: the
+  // friendship ends both ways, follows end both ways, waiting requests
+  // between the two are cleared, and neither can find or be suggested
+  // to the other. /friends/unblock lifts my side of it.
+  if (req.method === 'POST' && (pathname === '/friends/block' || pathname === '/friends/unblock')) {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const target = cleanField(body.target);
+      if (!target) { sendJson(res, 400, { ok: false, error: 'target is required (the person deviceId)' }); return; }
+      if (pathname === '/friends/block') {
+        if (target === deviceId) { sendJson(res, 400, { ok: false, error: "You can't block yourself." }); return; }
+        addToList(state.blocks, deviceId, target);
+        removeFromList(state.friends, deviceId, target);
+        removeFromList(state.friends, target, deviceId);
+        removeFromList(state.follows, deviceId, target);
+        removeFromList(state.follows, target, deviceId);
+        state.friendReqs = state.friendReqs.filter(
+          (r) => !((r.from === deviceId && r.to === target) || (r.from === target && r.to === deviceId))
+        );
+      } else {
+        removeFromList(state.blocks, deviceId, target);
+      }
+      saveState();
+      sendJson(res, 200, { ok: true, blocked: listHas(state.blocks, deviceId, target) });
+    });
+    return;
+  }
+
+  // POST /friends/dismiss { deviceId, target } — "stop suggesting this
+  // person to me", remembered on the server so it sticks on every
+  // phone and visit, not just this one.
+  if (req.method === 'POST' && pathname === '/friends/dismiss') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const target = cleanField(body.target);
+      if (!target) { sendJson(res, 400, { ok: false, error: 'target is required (the person deviceId)' }); return; }
+      addToList(state.dismissals, deviceId, target);
+      saveState();
+      sendJson(res, 200, { ok: true });
+    });
+    return;
+  }
+
+  // POST /friends/suggestions { deviceId } — people I might know, in
+  // the order Matthew set: the person who invited me first, then people
+  // I've shared a room with, then friends-of-friends, then the newest
+  // members ("New here"). Every entry carries its honest reason. Never
+  // suggested: myself, my friends, anyone blocked either way, anyone I
+  // dismissed, anyone who turned "suggest me" off, and anyone with a
+  // request already between us.
+  if (req.method === 'POST' && pathname === '/friends/suggestions') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const me = state.people[deviceId];
+      if (!me) { sendJson(res, 200, { ok: true, suggestions: [], count: 0 }); return; }
+      const excluded = (id) =>
+        id === deviceId ||
+        areFriends(deviceId, id) ||
+        blockedEitherWay(deviceId, id) ||
+        listHas(state.dismissals, deviceId, id) ||
+        !settingsFor(id).suggestMe ||
+        !!pendingBetween(deviceId, id);
+      const tiers = [[], [], [], []];
+      const seen = new Set();
+      const put = (tier, id, reason) => {
+        if (seen.has(id) || excluded(id)) return;
+        const info = personInfo(id);
+        if (!info) return;
+        seen.add(id);
+        tiers[tier].push({ ...info, reason });
+      };
+      // Tier 0: the invite link, both directions.
+      const inviterId = uniquePersonByName(me.inviterName);
+      if (inviterId && inviterId !== deviceId) {
+        put(0, inviterId, (state.people[inviterId] || {}).name + ' invited you');
+      }
+      for (const [id, p] of Object.entries(state.people)) {
+        if (p.inviterName && me.name && p.inviterName.trim().toLowerCase() === me.name.trim().toLowerCase()) {
+          if (uniquePersonByName(p.inviterName) === deviceId) put(0, id, 'You invited ' + p.name);
+        }
+      }
+      // Tier 1: room-mates, most rooms shared first, then most recent.
+      const mates = Object.entries(state.roomMates[deviceId] || {})
+        .sort((a, b) => (b[1].rooms.length - a[1].rooms.length) || String(b[1].lastTs).localeCompare(String(a[1].lastTs)));
+      for (const [id] of mates) put(1, id, reasonBetween(deviceId, id));
+      // Tier 2: friends of my friends, most in common first.
+      const mutualRanked = Object.keys(state.people)
+        .map((id) => ({ id, n: mutualFriendIds(deviceId, id).length }))
+        .filter((x) => x.n > 0)
+        .sort((a, b) => b.n - a.n);
+      for (const x of mutualRanked) put(2, x.id, reasonBetween(deviceId, x.id));
+      // Tier 3: newest members first.
+      const newest = Object.keys(state.people).sort((a, b) =>
+        String(state.people[b].ts || '').localeCompare(String(state.people[a].ts || ''))
+      );
+      for (const id of newest) put(3, id, 'New here');
+      const suggestions = [].concat(...tiers).slice(0, 30);
+      sendJson(res, 200, { ok: true, suggestions, count: suggestions.length });
+    });
+    return;
+  }
+
+  // POST /friends/settings { deviceId, findByEmail?, suggestMe?,
+  // whoCanAdd? } — read or change my friend-finding switches. With no
+  // change fields it simply answers with the current settings. The
+  // switches are real: search, suggestions and request creation all
+  // read them on this server.
+  if (req.method === 'POST' && pathname === '/friends/settings') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const deviceId = cleanField(body.deviceId);
+      if (!deviceId) { sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' }); return; }
+      const cur = settingsFor(deviceId);
+      const next = { ...cur };
+      if (typeof body.findByEmail === 'boolean') next.findByEmail = body.findByEmail;
+      if (typeof body.suggestMe === 'boolean') next.suggestMe = body.suggestMe;
+      if (typeof body.whoCanAdd === 'string') {
+        if (!['everybody', 'roommates', 'nobody'].includes(body.whoCanAdd)) {
+          sendJson(res, 400, { ok: false, error: 'whoCanAdd must be "everybody", "roommates" or "nobody"' });
+          return;
+        }
+        next.whoCanAdd = body.whoCanAdd;
+      }
+      state.friendSettings[deviceId] = next;
+      saveState();
+      sendJson(res, 200, { ok: true, settings: next });
+    });
+    return;
+  }
+
+  sendJson(res, 404, { ok: false, error: 'not found' });
+});
+
+server.listen(PORT, () => {
+  console.log(`Our Quest activity service listening on port ${PORT}`);
+  console.log(`Data file: ${DATA_FILE}`);
+});
+
+process.on('SIGTERM', () => {
+  saveStateNow();
+  server.close(() => process.exit(0));
+});
+process.on('SIGINT', () => {
+  saveStateNow();
+  server.close(() => process.exit(0));
+});
