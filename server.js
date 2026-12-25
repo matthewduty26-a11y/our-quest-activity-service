@@ -12,6 +12,10 @@ const path = require('path');
 const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
+// Safety-net token (Matthew, 2026-12-25): /state-export and
+// /state-import answer only when the x-oq-state-token header matches
+// this env var. Unset on the server = both routes stay dark (404).
+const STATE_TOKEN = process.env.OQ_STATE_TOKEN || '';
 const DATA_FILE = path.join(__dirname, 'data.json');
 
 const VALID_TYPES = new Set(['heart', 'emoji', 'comment', 'ping', 'answered']);
@@ -144,12 +148,9 @@ function cleanStoredMessage(m) {
   };
 }
 
-function loadState() {
-  try {
-    const raw = fs.readFileSync(DATA_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    const state = emptyState();
-    if (parsed && typeof parsed === 'object') {
+function sanitizeLoadedState(parsed) {
+  const state = emptyState();
+  if (parsed && typeof parsed === 'object') {
       if (parsed.totals) {
         for (const t of VALID_TYPES) {
           if (Number.isFinite(parsed.totals[t])) state.totals[t] = parsed.totals[t];
@@ -220,6 +221,7 @@ function loadState() {
               ring: PERSON_RINGS.has(p.ring) ? p.ring : '',
               email: typeof p.email === 'string' ? p.email.slice(0, 128) : '',
               inviterName: typeof p.inviterName === 'string' ? p.inviterName.slice(0, 128) : '',
+              firstSeen: typeof p.firstSeen === 'string' ? p.firstSeen : null,
               ts: typeof p.ts === 'string' ? p.ts : null,
             };
           }
@@ -296,7 +298,13 @@ function loadState() {
       if (parsed.lastUpdated) state.lastUpdated = parsed.lastUpdated;
       if (parsed.startedAt) state.startedAt = parsed.startedAt;
     }
-    return state;
+  return state;
+}
+
+function loadState() {
+  try {
+    const raw = fs.readFileSync(DATA_FILE, 'utf8');
+    return sanitizeLoadedState(JSON.parse(raw));
   } catch (err) {
     if (err.code !== 'ENOENT') {
       console.error('Could not read data file, starting fresh:', err.message);
@@ -334,6 +342,71 @@ function saveStateNow() {
     fs.renameSync(tmp, DATA_FILE);
   } catch (err) {
     console.error('Could not save data file:', err.message);
+  }
+}
+
+// The safety-net merge (Matthew, 2026-12-25): an imported snapshot
+// fills what the live state is missing and never lowers a number or
+// drops a live record. Posts, comments, messages and friend requests
+// merge by id (the live copy wins a tie); people, devices, visitors,
+// IPs and the rest fill missing keys (earliest firstSeen wins);
+// counters take the larger value. startedAt is never imported — it
+// belongs to the live boot.
+function mergeStateSnapshot(incoming) {
+  const inc = sanitizeLoadedState(incoming);
+  for (const t of VALID_TYPES) state.totals[t] = Math.max(state.totals[t] || 0, inc.totals[t] || 0);
+  state.friendAdds = Math.max(state.friendAdds, inc.friendAdds);
+  state.vrEntries = Math.max(state.vrEntries, inc.vrEntries);
+  state.parachuteJumps = Math.max(state.parachuteJumps, inc.parachuteJumps);
+  for (const a of ['town', 'game']) state.vrAreas[a] = Math.max(state.vrAreas[a] || 0, inc.vrAreas[a] || 0);
+  for (const [area, counts] of Object.entries(inc.areas)) {
+    if (!state.areas[area]) { state.areas[area] = counts; continue; }
+    if (counts && typeof counts === 'object') {
+      for (const t of VALID_TYPES) state.areas[area][t] = Math.max(state.areas[area][t] || 0, counts[t] || 0);
+    }
+  }
+  for (const [id, ts] of Object.entries(inc.devices)) if (!(id in state.devices)) state.devices[id] = ts;
+  for (const [id, ip] of Object.entries(inc.ips)) if (!(id in state.ips)) state.ips[id] = ip;
+  for (const [tok, ts] of Object.entries(inc.parachuteJumpers)) if (!(tok in state.parachuteJumpers)) state.parachuteJumpers[tok] = ts;
+  for (const [id, rec] of Object.entries(inc.visitors)) {
+    const live = state.visitors[id];
+    if (!live) { state.visitors[id] = rec; continue; }
+    state.visitors[id] = {
+      firstSeen: live.firstSeen && rec.firstSeen ? (live.firstSeen < rec.firstSeen ? live.firstSeen : rec.firstSeen) : (live.firstSeen || rec.firstSeen),
+      lastSeen: live.lastSeen > rec.lastSeen ? live.lastSeen : rec.lastSeen,
+      visits: Math.max(live.visits || 0, rec.visits || 0),
+      returns: Math.max(live.returns || 0, rec.returns || 0),
+      entryMethod: live.entryMethod || rec.entryMethod || '',
+    };
+  }
+  for (const [id, p] of Object.entries(inc.people)) {
+    const live = state.people[id];
+    if (!live) { state.people[id] = p; continue; }
+    if (p.firstSeen && (!live.firstSeen || p.firstSeen < live.firstSeen)) live.firstSeen = p.firstSeen;
+  }
+  const unionById = (liveArr, incArr, cap) => {
+    const seen = new Set(liveArr.map((x) => x.id));
+    const merged = liveArr.slice();
+    for (const item of incArr) if (item && item.id && !seen.has(item.id)) { merged.push(item); seen.add(item.id); }
+    merged.sort((a, b) => (String(a.ts || '') < String(b.ts || '') ? -1 : 1));
+    return merged.slice(-cap);
+  };
+  state.posts = unionById(state.posts, inc.posts, MAX_POSTS_STORED);
+  state.comments = unionById(state.comments, inc.comments, MAX_COMMENTS_STORED);
+  state.messages = unionById(state.messages, inc.messages, MAX_MESSAGES_STORED);
+  state.friendReqs = unionById(state.friendReqs, inc.friendReqs, 1000);
+  const subSeen = new Set(state.pushSubs.map((s) => s.endpoint));
+  for (const s of inc.pushSubs) if (s && s.endpoint && !subSeen.has(s.endpoint)) { state.pushSubs.push(s); subSeen.add(s.endpoint); }
+  state.pushSubs = state.pushSubs.slice(-500);
+  for (const key of ['friends', 'follows', 'blocks', 'dismissals']) {
+    for (const [id, list] of Object.entries(inc[key])) {
+      const set = new Set(state[key][id] || []);
+      for (const x of list) set.add(x);
+      state[key][id] = Array.from(set).slice(0, 500);
+    }
+  }
+  for (const key of ['friendSettings', 'reqOutcomes', 'reqDaily', 'roomMates']) {
+    for (const [id, v] of Object.entries(inc[key])) if (!(id in state[key])) state[key][id] = v;
   }
 }
 
@@ -988,6 +1061,38 @@ const server = http.createServer((req, res) => {
 
   if (req.method === 'GET' && pathname === '/health') {
     sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  // The safety net (Matthew, 2026-12-25): state export/import for
+  // Roman's off-server backup, so a restart or redeploy can never
+  // empty the wall, the people, or the counters again. Both routes
+  // need the OQ_STATE_TOKEN header; without a match (or with the
+  // token unset) they answer exactly like an unknown route. Import
+  // MERGES (see mergeStateSnapshot) — it cannot lower a number or
+  // drop a live record.
+  if (pathname === '/state-export' || pathname === '/state-import') {
+    const given = req.headers['x-oq-state-token'];
+    const tokenOk = !!STATE_TOKEN && typeof given === 'string' && given.length === STATE_TOKEN.length &&
+      crypto.timingSafeEqual(Buffer.from(given), Buffer.from(STATE_TOKEN));
+    if (!tokenOk) { sendJson(res, 404, { ok: false, error: 'not found' }); return; }
+    if (req.method === 'GET' && pathname === '/state-export') {
+      sendJson(res, 200, { ok: true, exportedAt: new Date().toISOString(), state });
+      return;
+    }
+    if (req.method === 'POST' && pathname === '/state-import') {
+      readJsonBody(req, 32 * 1024 * 1024, (err, body) => {
+        if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+        if (err || !body || typeof body !== 'object') { sendJson(res, 400, { ok: false, error: 'a JSON state object is required' }); return; }
+        const incoming = body.state && typeof body.state === 'object' ? body.state : body;
+        mergeStateSnapshot(incoming);
+        state.lastUpdated = new Date().toISOString();
+        saveState();
+        sendJson(res, 200, { ok: true, posts: state.posts.length, peopleCount: Object.keys(state.people).length, deviceCount: Object.keys(state.devices).length, visitorCount: Object.keys(state.visitors).length });
+      });
+      return;
+    }
+    sendJson(res, 404, { ok: false, error: 'not found' });
     return;
   }
 
