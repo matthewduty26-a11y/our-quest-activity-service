@@ -55,6 +55,7 @@ function emptyState() {
     areas: {}, // area -> { heart, emoji, comment, ping, answered }
     devices: {}, // deviceId -> last seen ISO timestamp (devices that DID something: heart/post/ping/presence/friend)
     visitors: {}, // deviceId -> last entered ISO timestamp (everyone who came through the front door, lookers included)
+    ips: {}, // deviceId -> last IP seen for that device (Matthew's ruling, 2026-12-25: "Ip is fine") — handed back on GET /people only
     friendAdds: 0, // total friend adds/requests accepted, platform-wide (a count only — no names, no graph)
     vrEntries: 0, // total VR sessions actually entered, platform-wide (Dec 19, Matthew: "keep count on that too" — a count only)
     vrAreas: { town: 0, game: 0 }, // the same VR entries split by where they stepped in: the town or the game
@@ -157,6 +158,11 @@ function loadState() {
       if (parsed.areas && typeof parsed.areas === 'object') state.areas = parsed.areas;
       if (parsed.devices && typeof parsed.devices === 'object') state.devices = parsed.devices;
       if (parsed.visitors && typeof parsed.visitors === 'object') state.visitors = parsed.visitors;
+      if (parsed.ips && typeof parsed.ips === 'object') {
+        for (const [id, ip] of Object.entries(parsed.ips)) {
+          if (typeof ip === 'string' && ip) state.ips[id.slice(0, MAX_FIELD_LEN)] = ip.slice(0, 64);
+        }
+      }
       if (Number.isFinite(parsed.friendAdds) && parsed.friendAdds >= 0) {
         state.friendAdds = Math.floor(parsed.friendAdds);
       }
@@ -333,6 +339,30 @@ function cleanField(value) {
   const v = value.trim();
   if (!v || v.length > MAX_FIELD_LEN) return null;
   return v;
+}
+
+// The visitor's IP address. Render (like most proxies) puts the
+// original visitor first in x-forwarded-for; with no proxy in front,
+// the socket's own address is all there is. User agents are
+// deliberately never read anywhere in this service.
+function clientIp(req) {
+  const xff = req.headers && req.headers['x-forwarded-for'];
+  if (typeof xff === 'string') {
+    const first = xff.split(',')[0].trim();
+    if (first) return first.slice(0, 64);
+  }
+  const ra = req.socket && req.socket.remoteAddress;
+  return typeof ra === 'string' ? ra.slice(0, 64) : '';
+}
+
+// Remember the last IP seen for a device (Matthew's ruling,
+// 2026-12-25: "Ip is fine"). Stored per deviceId next to the visitor
+// records; the only place it is handed back is GET /people, which
+// Matthew's private stat board reads. Nothing else about any record
+// changes.
+function noteIp(deviceId, req) {
+  const ip = clientIp(req);
+  if (ip) state.ips[deviceId] = ip;
 }
 
 // Post / comment body text: required, non-empty once trimmed, capped.
@@ -684,14 +714,14 @@ setInterval(() => {
 // the numbers are always "in the room right now", never a history.
 
 const PRESENCE_TTL_MS = 75 * 1000;
-const presence = new Map(); // deviceId -> { room, ts } — memory only
+const presence = new Map(); // deviceId -> { room, ts, ip } — memory only
 
-function presenceBeat(deviceId, room) {
+function presenceBeat(deviceId, room, ip) {
   if (!room) {
     presence.delete(deviceId);
     return;
   }
-  presence.set(deviceId, { room, ts: Date.now() });
+  presence.set(deviceId, { room, ts: Date.now(), ip: ip || '' });
 }
 
 function roomsNow() {
@@ -707,6 +737,21 @@ function roomsNow() {
     total += 1;
   }
   return { roomsNow: counts, inRoomsNow: total };
+}
+
+// The IPs currently in each room, from the same live presence beats.
+// Additive only: roomsNow / inRoomsNow keep their exact old shape for
+// every existing consumer; this rides along on GET /presence for
+// Matthew's stat board ("who's where", 2026-12-25).
+function presenceIpsByRoom() {
+  const cutoff = Date.now() - PRESENCE_TTL_MS;
+  const byRoom = {};
+  for (const p of presence.values()) {
+    if (p.ts < cutoff || !p.ip) continue;
+    if (!byRoom[p.room]) byRoom[p.room] = [];
+    if (!byRoom[p.room].includes(p.ip)) byRoom[p.room].push(p.ip);
+  }
+  return byRoom;
 }
 
 // ---------- friend finding (2026-12-11, Matthew's build order) ----------
@@ -870,6 +915,41 @@ function uniquePersonByName(name) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+// ---------- Neocities views / hits (for Matthew's stat board) ----------
+// GET /views reads the Neocities site-info API from here and hands
+// back { views, hits }. Neocities sends no CORS headers, so a browser
+// cannot read that API itself — the board used to go through a flaky
+// public relay. This server already answers with open CORS, so the
+// board reads the numbers from here instead. A ~30-second server-side
+// cache keeps board polls from hammering Neocities; if a refresh
+// fails, the last good numbers are served rather than an error.
+const NEOCITIES_INFO_URL = 'https://neocities.org/api/info?sitename=our-quest';
+const VIEWS_CACHE_MS = 30 * 1000;
+let viewsCache = { views: null, hits: null, fetchedAt: 0 };
+
+function fetchNeocitiesViews(cb) {
+  const up = https.get(NEOCITIES_INFO_URL, (resp) => {
+    let data = '';
+    resp.on('data', (chunk) => { data += chunk; });
+    resp.on('end', () => {
+      try {
+        const info = (JSON.parse(data) || {}).info || {};
+        const views = Number(info.views);
+        const hits = Number(info.hits);
+        if (!Number.isFinite(views) || !Number.isFinite(hits)) {
+          cb(new Error('unexpected Neocities payload'));
+          return;
+        }
+        cb(null, { views, hits });
+      } catch (e) {
+        cb(e);
+      }
+    });
+  });
+  up.on('error', cb);
+  up.setTimeout(8000, () => up.destroy(new Error('Neocities read timed out')));
+}
+
 // ---------- server ----------
 
 const server = http.createServer((req, res) => {
@@ -920,6 +1000,26 @@ const server = http.createServer((req, res) => {
       inRoomsNow: now.inRoomsNow,
       lastUpdated: state.lastUpdated,
       startedAt: state.startedAt,
+    });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/views') {
+    if (viewsCache.views !== null && Date.now() - viewsCache.fetchedAt < VIEWS_CACHE_MS) {
+      sendJson(res, 200, { ok: true, views: viewsCache.views, hits: viewsCache.hits, cached: true });
+      return;
+    }
+    fetchNeocitiesViews((err, v) => {
+      if (err) {
+        if (viewsCache.views !== null) {
+          sendJson(res, 200, { ok: true, views: viewsCache.views, hits: viewsCache.hits, cached: true, stale: true });
+          return;
+        }
+        sendJson(res, 502, { ok: false, error: 'could not read Neocities right now' });
+        return;
+      }
+      viewsCache = { views: v.views, hits: v.hits, fetchedAt: Date.now() };
+      sendJson(res, 200, { ok: true, views: v.views, hits: v.hits, cached: false });
     });
     return;
   }
@@ -1513,6 +1613,7 @@ const server = http.createServer((req, res) => {
       const emailRaw = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
       const email = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(emailRaw) ? emailRaw.slice(0, 128) : prev.email || '';
       const inviterName = cleanField(body.inviter) || prev.inviterName || '';
+      noteIp(deviceId, req);
       state.people[deviceId] = { name, pic: mergedPic, shape: mergedShape, ring, email, inviterName, ts: new Date().toISOString() };
       state.devices[deviceId] = new Date().toISOString();
       state.lastUpdated = new Date().toISOString();
@@ -1527,7 +1628,7 @@ const server = http.createServer((req, res) => {
   // the name is what people pick from.
   if (req.method === 'GET' && pathname === '/people') {
     const people = Object.entries(state.people)
-      .map(([deviceId, p]) => ({ deviceId, name: p.name, pic: p.pic || '', shape: p.shape || 'circle', ring: p.ring || '', ts: p.ts }))
+      .map(([deviceId, p]) => ({ deviceId, name: p.name, pic: p.pic || '', shape: p.shape || 'circle', ring: p.ring || '', ip: state.ips[deviceId] || '', ts: p.ts }))
       .sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')));
     sendJson(res, 200, { ok: true, people, count: people.length });
     return;
@@ -1643,6 +1744,7 @@ const server = http.createServer((req, res) => {
         sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
         return;
       }
+      noteIp(deviceId, req);
       state.visitors[deviceId] = new Date().toISOString();
       state.lastUpdated = new Date().toISOString();
       saveState();
@@ -1794,7 +1896,8 @@ const server = http.createServer((req, res) => {
         return;
       }
       const room = cleanField(body.room); // null when empty/missing = check-out
-      presenceBeat(deviceId, room);
+      noteIp(deviceId, req);
+      presenceBeat(deviceId, room, clientIp(req));
       if (room) noteRoomMates(deviceId, room); // friend finding: remember who shared this room
       // A heartbeat is real activity (added 2026-12-09, counter fix):
       // count the device among the known devices and let the server's
@@ -1815,7 +1918,7 @@ const server = http.createServer((req, res) => {
   // not want the full /totals payload.
   if (req.method === 'GET' && pathname === '/presence') {
     const now = roomsNow();
-    sendJson(res, 200, { ok: true, roomsNow: now.roomsNow, inRoomsNow: now.inRoomsNow });
+    sendJson(res, 200, { ok: true, roomsNow: now.roomsNow, inRoomsNow: now.inRoomsNow, ipsByRoom: presenceIpsByRoom() });
     return;
   }
 
