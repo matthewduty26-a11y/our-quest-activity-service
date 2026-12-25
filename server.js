@@ -13,9 +13,11 @@ const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
 // Safety-net token (Matthew, 2026-12-25): /state-export and
-// /state-import answer only when the x-oq-state-token header matches
-// this env var. Unset on the server = both routes stay dark (404).
-const STATE_TOKEN = process.env.OQ_STATE_TOKEN || '';
+// /state-import answer only when the SHA-256 of the x-oq-state-token
+// header matches this env var. The server holds only the hash, so the
+// hash itself is not the key and can travel openly; the token never
+// leaves Roman's side. Unset = both routes stay dark (404).
+const STATE_TOKEN_SHA256 = process.env.OQ_STATE_TOKEN_SHA256 || '';
 const DATA_FILE = path.join(__dirname, 'data.json');
 
 const VALID_TYPES = new Set(['heart', 'emoji', 'comment', 'ping', 'answered']);
@@ -1073,8 +1075,9 @@ const server = http.createServer((req, res) => {
   // drop a live record.
   if (pathname === '/state-export' || pathname === '/state-import') {
     const given = req.headers['x-oq-state-token'];
-    const tokenOk = !!STATE_TOKEN && typeof given === 'string' && given.length === STATE_TOKEN.length &&
-      crypto.timingSafeEqual(Buffer.from(given), Buffer.from(STATE_TOKEN));
+    const givenHash = typeof given === 'string' && given ? crypto.createHash('sha256').update(given).digest('hex') : '';
+    const tokenOk = !!STATE_TOKEN_SHA256 && givenHash.length === STATE_TOKEN_SHA256.length &&
+      crypto.timingSafeEqual(Buffer.from(givenHash), Buffer.from(STATE_TOKEN_SHA256));
     if (!tokenOk) { sendJson(res, 404, { ok: false, error: 'not found' }); return; }
     if (req.method === 'GET' && pathname === '/state-export') {
       sendJson(res, 200, { ok: true, exportedAt: new Date().toISOString(), state });
