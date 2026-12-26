@@ -20,7 +20,7 @@ const PORT = process.env.PORT || 3000;
 const STATE_TOKEN_SHA256 = process.env.OQ_STATE_TOKEN_SHA256 || '';
 const DATA_FILE = path.join(__dirname, 'data.json');
 
-const VALID_TYPES = new Set(['heart', 'emoji', 'comment', 'ping', 'answered']);
+const VALID_TYPES = new Set(['heart', 'emoji', 'comment', 'ping', 'answered', 'thumb']);
 const MAX_BODY_BYTES = 16 * 1024; // events are tiny; reject anything bigger
 const MAX_FIELD_LEN = 128;
 
@@ -57,8 +57,8 @@ const PERSON_RINGS = new Set(['lantern', 'porch', 'meadow', 'harbor', 'classic',
 
 function emptyState() {
   return {
-    totals: { heart: 0, emoji: 0, comment: 0, ping: 0, answered: 0 },
-    areas: {}, // area -> { heart, emoji, comment, ping, answered }
+    totals: { heart: 0, emoji: 0, comment: 0, ping: 0, answered: 0, thumb: 0 },
+    areas: {}, // area -> { heart, emoji, comment, ping, answered, thumb }
     devices: {}, // deviceId -> last seen ISO timestamp (devices that DID something: heart/post/ping/presence/friend)
     visitors: {}, // deviceId -> visit record { firstSeen, lastSeen, visits, returns, entryMethod } (everyone who came through the front door, lookers included; older saves held a bare timestamp — loadState migrates them)
     ips: {}, // deviceId -> last IP seen for that device (Matthew's ruling, 2026-12-25: "Ip is fine") — handed back on GET /people only
@@ -158,7 +158,18 @@ function sanitizeLoadedState(parsed) {
           if (Number.isFinite(parsed.totals[t])) state.totals[t] = parsed.totals[t];
         }
       }
-      if (parsed.areas && typeof parsed.areas === 'object') state.areas = parsed.areas;
+      if (parsed.areas && typeof parsed.areas === 'object') {
+        state.areas = parsed.areas;
+        // Normalize older saves: every area record carries every type
+        // (a missing key would turn count += 1 into NaN).
+        for (const rec of Object.values(state.areas)) {
+          if (rec && typeof rec === 'object') {
+            for (const t of VALID_TYPES) {
+              if (!Number.isFinite(rec[t])) rec[t] = 0;
+            }
+          }
+        }
+      }
       if (parsed.devices && typeof parsed.devices === 'object') state.devices = parsed.devices;
       if (parsed.visitors && typeof parsed.visitors === 'object') {
         // Migrate older saves (deviceId -> bare ISO timestamp) into
@@ -1188,7 +1199,7 @@ const server = http.createServer((req, res) => {
       if (!type || !VALID_TYPES.has(type)) {
         sendJson(res, 400, {
           ok: false,
-          error: 'type must be one of: heart, emoji, comment, ping, answered',
+          error: 'type must be one of: heart, emoji, comment, ping, answered, thumb',
         });
         return;
       }
@@ -1208,7 +1219,7 @@ const server = http.createServer((req, res) => {
       // Increment counters.
       state.totals[type] += 1;
       if (!state.areas[area]) {
-        state.areas[area] = { heart: 0, emoji: 0, comment: 0, ping: 0, answered: 0 };
+        state.areas[area] = { heart: 0, emoji: 0, comment: 0, ping: 0, answered: 0, thumb: 0 };
       }
       state.areas[area][type] += 1;
       state.devices[deviceId] = new Date().toISOString();
