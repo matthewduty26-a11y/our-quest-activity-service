@@ -21,6 +21,12 @@ const STATE_TOKEN_SHA256 = process.env.OQ_STATE_TOKEN_SHA256 || '';
 const DATA_FILE = path.join(__dirname, 'data.json');
 
 const VALID_TYPES = new Set(['heart', 'emoji', 'comment', 'ping', 'answered', 'thumb']);
+// The door's one question (Dec 26, 2026): "How did you find us?" —
+// the only choices the door offers. Answers are aggregate counts
+// only: the foundUs bucket in the state holds one number per
+// choice, and nothing about the person who tapped is stored
+// with an answer.
+const FOUND_US_CHOICES = ['friend', 'facebook', 'play', 'youtube', 'search', 'stumbled'];
 const MAX_BODY_BYTES = 16 * 1024; // events are tiny; reject anything bigger
 const MAX_FIELD_LEN = 128;
 
@@ -65,6 +71,7 @@ function emptyState() {
     friendAdds: 0, // total friend adds/requests accepted, platform-wide (a count only — no names, no graph)
     vrEntries: 0, // total VR sessions actually entered, platform-wide (Dec 19, Matthew: "keep count on that too" — a count only)
     vrAreas: { town: 0, game: 0 }, // the same VR entries split by where they stepped in: the town or the game
+    foundUs: { friend: 0, facebook: 0, play: 0, youtube: 0, search: 0, stumbled: 0 }, // "How did you find us?" — the door's one question (Dec 26): aggregate counts per choice, nothing per-person
     parachuteJumps: 0, // total Tower parachute jumps that reached the ground, platform-wide (Dec 24 — a count only)
     parachuteJumpers: {}, // anonymous per-device token -> first jump ISO timestamp (the "how many people" count — tokens only: no names, no IPs, no user agents)
     posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts, edited, codeCard? }
@@ -204,6 +211,13 @@ function sanitizeLoadedState(parsed) {
         for (const a of ['town', 'game']) {
           if (Number.isFinite(parsed.vrAreas[a]) && parsed.vrAreas[a] >= 0) {
             state.vrAreas[a] = Math.floor(parsed.vrAreas[a]);
+          }
+        }
+      }
+      if (parsed.foundUs && typeof parsed.foundUs === 'object') {
+        for (const c of FOUND_US_CHOICES) {
+          if (Number.isFinite(parsed.foundUs[c]) && parsed.foundUs[c] >= 0) {
+            state.foundUs[c] = Math.floor(parsed.foundUs[c]);
           }
         }
       }
@@ -370,6 +384,7 @@ function mergeStateSnapshot(incoming) {
   for (const t of VALID_TYPES) state.totals[t] = Math.max(state.totals[t] || 0, inc.totals[t] || 0);
   state.friendAdds = Math.max(state.friendAdds, inc.friendAdds);
   state.vrEntries = Math.max(state.vrEntries, inc.vrEntries);
+  for (const c of FOUND_US_CHOICES) state.foundUs[c] = Math.max(state.foundUs[c] || 0, inc.foundUs[c] || 0);
   state.parachuteJumps = Math.max(state.parachuteJumps, inc.parachuteJumps);
   for (const a of ['town', 'game']) state.vrAreas[a] = Math.max(state.vrAreas[a] || 0, inc.vrAreas[a] || 0);
   for (const [area, counts] of Object.entries(inc.areas)) {
@@ -1121,6 +1136,7 @@ const server = http.createServer((req, res) => {
       friendAdds: state.friendAdds,
       vrEntries: state.vrEntries,
       vrAreas: state.vrAreas,
+      foundUs: state.foundUs,
       parachuteJumps: state.parachuteJumps,
       parachutePeople: Object.keys(state.parachuteJumpers).length,
       peopleCount: Object.keys(state.people).length,
@@ -1131,6 +1147,7 @@ const server = http.createServer((req, res) => {
         deviceCount: 'devices that did something (heart, post, ping, presence, friend add)',
         friendAdds: 'friend requests/adds accepted, platform-wide total',
         vrEntries: 'times somebody actually stepped into VR (town + game together; vrAreas splits the two)',
+        foundUs: 'how people found Our Quest — answers to the one question on the door (aggregate counts per choice; nothing about the person is kept)',
         parachuteJumps: 'Tower parachute jumps that reached the ground, platform-wide total',
         parachutePeople: 'people who have jumped off the Tower (anonymous per-device tokens — one token, one person)',
       },
@@ -1967,6 +1984,42 @@ const server = http.createServer((req, res) => {
       state.lastUpdated = new Date().toISOString();
       saveState();
       sendJson(res, 200, { ok: true, vrEntries: state.vrEntries, vrAreas: state.vrAreas });
+    });
+    return;
+  }
+
+  // ---------- "How did you find us?" (Dec 26, 2026) ----------
+  // POST /found-us { choice, deviceId? } — one tap answering the
+  // door's one question. choice must be one of FOUND_US_CHOICES.
+  // The answer is a single +1 in the aggregate foundUs bucket:
+  // no name, no email and no per-device record of the answer is
+  // kept — the same counts-only rule as the VR and parachute
+  // counts. deviceId is optional; when it comes along it only
+  // refreshes that device's last-seen time, exactly like /vr.
+  if (req.method === 'POST' && pathname === '/found-us') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const choice = cleanField(body.choice);
+      if (!choice || !FOUND_US_CHOICES.includes(choice)) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'choice must be one of: ' + FOUND_US_CHOICES.join(', '),
+        });
+        return;
+      }
+      state.foundUs[choice] += 1;
+      const deviceId = cleanField(body.deviceId);
+      if (deviceId) state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, { ok: true, choice, count: state.foundUs[choice], foundUs: state.foundUs });
     });
     return;
   }
