@@ -788,6 +788,98 @@ async function pushBuzzAll(name, pic, shape) {
   return pushToSubs(state.pushSubs.slice(), callPayloadText(name, pic, shape));
 }
 
+// ---------- the wall-post buzz (Dec 26, 2026) ----------
+// Matthew's build-list order: "everybody should be notified" — a new
+// post on the wall buzzes every subscribed phone, except the poster's
+// own phones (subscriptions carrying the poster's deviceId are skipped;
+// a person does not need a buzz for their own post). The payload is
+// the contract with the root oq-sw.js: type:'post' + title/body in
+// plain words is what makes the phone render "New post on Our Quest".
+
+function postPayloadText(post) {
+  const name = typeof post.name === 'string' && post.name ? post.name : 'Someone';
+  const text = typeof post.text === 'string' ? post.text.replace(/\s+/g, ' ').trim() : '';
+  const preview = text.length > 90 ? text.slice(0, 87) + '...' : text;
+  return JSON.stringify({
+    type: 'post',
+    name: name,
+    title: 'New post on Our Quest',
+    body: preview ? name + ' posted on the wall: ' + preview : name + ' posted on the wall.',
+  });
+}
+
+// Fire-and-forget from POST /post: the post itself never waits on push
+// services. Every attempt is logged, so a buzz can be checked after
+// the fact. Returns a promise for how many phones accepted the buzz.
+function pushPostBuzz(post) {
+  const targets = state.pushSubs.filter(
+    (s) => !(s.deviceId && post.deviceId && s.deviceId === post.deviceId)
+  );
+  if (!targets.length) {
+    console.log('[push] post ' + post.id + ': no subscribed phones to buzz');
+    return Promise.resolve(0);
+  }
+  return pushToSubs(targets, postPayloadText(post))
+    .then((sent) => {
+      console.log(
+        '[push] post ' + post.id + ': buzzed ' + sent + ' of ' + targets.length + ' subscribed phones'
+      );
+      return sent;
+    })
+    .catch((err) => {
+      console.log('[push] post ' + post.id + ': buzz failed: ' + err.message);
+      return 0;
+    });
+}
+
+// ---------- the comment-on-your-post buzz (Dec 26, 2026) ----------
+// Matthew's scope confirmation (Dec 26, 16:52): the posts piece fires
+// "when somebody posts or when somebody comments on your post." A
+// comment buzzes ONLY the post author's subscribed phones (targeted,
+// via pushBuzzTo) — not everybody, and never the commenter's own
+// phones when they comment on their own post. Same posts sound (buzz)
+// as a new post. The author is found in state.posts by postId; a
+// comment on a built-in site post (postId not in state.posts) has no
+// server-side author device to buzz, so it logs and skips — stated
+// plainly in the build report, not faked.
+
+function commentPayloadText(comment) {
+  const name = typeof comment.name === 'string' && comment.name ? comment.name : 'Someone';
+  const text = typeof comment.text === 'string' ? comment.text.replace(/\s+/g, ' ').trim() : '';
+  const preview = text.length > 90 ? text.slice(0, 87) + '...' : text;
+  return JSON.stringify({
+    type: 'comment',
+    name: name,
+    title: 'New comment on your post',
+    body: preview ? name + ' commented on your post: ' + preview : name + ' commented on your post.',
+  });
+}
+
+// Fire-and-forget from POST /comment: the comment itself never waits
+// on push services. Every outcome is logged server-side.
+function pushCommentBuzz(comment) {
+  const post = state.posts.find((p) => p.id === comment.postId);
+  if (!post || !post.deviceId) {
+    console.log('[push] comment ' + comment.id + ': post author not on the server (built-in post) — no buzz');
+    return Promise.resolve(0);
+  }
+  if (post.deviceId === comment.deviceId) {
+    console.log('[push] comment ' + comment.id + ': commenter is the post author — no buzz');
+    return Promise.resolve(0);
+  }
+  return pushBuzzTo(post.deviceId, commentPayloadText(comment))
+    .then((sent) => {
+      console.log(
+        '[push] comment ' + comment.id + ': buzzed ' + sent + ' of the post author\'s subscribed phones'
+      );
+      return sent;
+    })
+    .catch((err) => {
+      console.log('[push] comment ' + comment.id + ': buzz failed: ' + err.message);
+      return 0;
+    });
+}
+
 // ---------- live ring channel (Server-Sent Events) ----------
 // Pages that are OPEN hold one /events stream each, keyed by deviceId.
 // A POST /ring pushes a "ring" event down the callee's stream instantly —
@@ -1329,6 +1421,11 @@ const server = http.createServer((req, res) => {
       state.lastUpdated = new Date().toISOString();
       saveState();
 
+      // The wall-post buzz (Dec 26): a landed post notifies every
+      // subscribed phone except the poster's own. Not awaited —
+      // posting stays instant; the attempt is logged server-side.
+      pushPostBuzz(post);
+
       sendJson(res, 200, { ok: true, post: publicPost(post) });
     });
     return;
@@ -1386,6 +1483,11 @@ const server = http.createServer((req, res) => {
       state.devices[deviceId] = new Date().toISOString();
       state.lastUpdated = new Date().toISOString();
       saveState();
+
+      // The comment-on-your-post buzz (Dec 26): a landed comment
+      // buzzes the post author's subscribed phones only. Not
+      // awaited — commenting stays instant; the attempt is logged.
+      pushCommentBuzz(comment);
 
       sendJson(res, 200, { ok: true, comment });
     });
@@ -1637,6 +1739,34 @@ const server = http.createServer((req, res) => {
       state.lastUpdated = new Date().toISOString();
       saveState();
       sendJson(res, 200, { ok: true, subscriptions: state.pushSubs.length });
+    });
+    return;
+  }
+
+  // POST /push/unsubscribe { endpoint } — the other half of the
+  // Settings notifications toggle (Dec 26): turning notifications off
+  // removes the subscription here as well as on the phone itself, so
+  // the server stops buzzing a phone that said stop. An unknown
+  // endpoint is a quiet no-op — already gone is off.
+  if (req.method === 'POST' && pathname === '/push/unsubscribe') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err || 'bad body' });
+        return;
+      }
+      const endpoint = body && typeof body.endpoint === 'string' ? body.endpoint : '';
+      if (!endpoint) {
+        sendJson(res, 400, { ok: false, error: 'endpoint is required' });
+        return;
+      }
+      const before = state.pushSubs.length;
+      state.pushSubs = state.pushSubs.filter((s) => s.endpoint !== endpoint);
+      const removed = before - state.pushSubs.length;
+      if (removed) {
+        state.lastUpdated = new Date().toISOString();
+        saveState();
+      }
+      sendJson(res, 200, { ok: true, removed, subscriptions: state.pushSubs.length });
     });
     return;
   }
