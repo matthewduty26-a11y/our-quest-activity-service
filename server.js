@@ -27,6 +27,18 @@ const VALID_TYPES = new Set(['heart', 'emoji', 'comment', 'ping', 'answered', 't
 // choice, and nothing about the person who tapped is stored
 // with an answer.
 const FOUND_US_CHOICES = ['friend', 'facebook', 'play', 'youtube', 'search', 'stumbled'];
+// Per-app open counts (Dec 26, 2026): Matthew's standing order is
+// "put all our popular apps at the top of the page" — ranked by
+// REAL opens. The appOpens bucket holds one aggregate number per
+// app: how many times that app was opened, and nothing else. No
+// name, no email and no per-device record rides with an open —
+// the same counts-only rule as foundUs. The names are the All
+// Areas grid's settled display names (plus one route name used
+// inside CineQuest); anything else is refused, so the bucket can
+// only ever hold real app names.
+const APP_OPEN_NAMES = [
+  'Home — Posting Wall', 'Home', 'Quest Flips', 'Business Center', 'Quest Tickets and Merch', 'CineQuest', 'Quest Mail', 'Buddy Messages', 'Complaints Box', 'News', 'Community News', 'House Rules', 'Idea Center', 'Settings', 'Moose', 'Video Editor', 'Face Fun', 'Builders Board', 'Work Board', 'Lawn Care Board', 'Neighbor Hands', 'Hour Bank', 'Quest Family and Care', 'Village Stroll', 'The Park', 'Creators Collide', 'Birthday Wall', 'True Price Meter', 'Quest Market and Trail', 'Lost Lantern', 'Quest Purse', 'Porch Clubs', 'Borrow Barn', 'Free Porch', 'Town RSVP', 'Our Quest Ave.', 'Wish Compass', 'Convenient Spots', 'Check Your Neighborhood', 'Boost Button', 'Everything Pass', 'Crew of Two', 'Giant Chest Day', 'Village Green Board', 'Question of the Day', 'Quest DJ Booth', 'Treasure Tags', 'Style Quest Boards', 'Been-There Circles', 'My Quest Home Base', 'Maker How-To Shelf', 'Quest Stall Room', 'Shop Scribbles', 'Quest Endorsements', 'Treasure Box Club', 'One Honest Grade', 'Reunion Rooms', 'Almost Met You', 'Captain\'s Passport', 'Kick It', 'Compadres', 'Shop', 'Quest Retro Games and Media',
+];
 const MAX_BODY_BYTES = 16 * 1024; // events are tiny; reject anything bigger
 const MAX_FIELD_LEN = 128;
 
@@ -72,6 +84,7 @@ function emptyState() {
     vrEntries: 0, // total VR sessions actually entered, platform-wide (Dec 19, Matthew: "keep count on that too" — a count only)
     vrAreas: { town: 0, game: 0 }, // the same VR entries split by where they stepped in: the town or the game
     foundUs: { friend: 0, facebook: 0, play: 0, youtube: 0, search: 0, stumbled: 0 }, // "How did you find us?" — the door's one question (Dec 26): aggregate counts per choice, nothing per-person
+    appOpens: { 'Home — Posting Wall': 0, 'Home': 0, 'Quest Flips': 0, 'Business Center': 0, 'Quest Tickets and Merch': 0, 'CineQuest': 0, 'Quest Mail': 0, 'Buddy Messages': 0, 'Complaints Box': 0, 'News': 0, 'Community News': 0, 'House Rules': 0, 'Idea Center': 0, 'Settings': 0, 'Moose': 0, 'Video Editor': 0, 'Face Fun': 0, 'Builders Board': 0, 'Work Board': 0, 'Lawn Care Board': 0, 'Neighbor Hands': 0, 'Hour Bank': 0, 'Quest Family and Care': 0, 'Village Stroll': 0, 'The Park': 0, 'Creators Collide': 0, 'Birthday Wall': 0, 'True Price Meter': 0, 'Quest Market and Trail': 0, 'Lost Lantern': 0, 'Quest Purse': 0, 'Porch Clubs': 0, 'Borrow Barn': 0, 'Free Porch': 0, 'Town RSVP': 0, 'Our Quest Ave.': 0, 'Wish Compass': 0, 'Convenient Spots': 0, 'Check Your Neighborhood': 0, 'Boost Button': 0, 'Everything Pass': 0, 'Crew of Two': 0, 'Giant Chest Day': 0, 'Village Green Board': 0, 'Question of the Day': 0, 'Quest DJ Booth': 0, 'Treasure Tags': 0, 'Style Quest Boards': 0, 'Been-There Circles': 0, 'My Quest Home Base': 0, 'Maker How-To Shelf': 0, 'Quest Stall Room': 0, 'Shop Scribbles': 0, 'Quest Endorsements': 0, 'Treasure Box Club': 0, 'One Honest Grade': 0, 'Reunion Rooms': 0, 'Almost Met You': 0, 'Captain\'s Passport': 0, 'Kick It': 0, 'Compadres': 0, 'Shop': 0, 'Quest Retro Games and Media': 0 }, // per-app open counts (Dec 26): aggregate opens per app name, nothing per-person
     parachuteJumps: 0, // total Tower parachute jumps that reached the ground, platform-wide (Dec 24 — a count only)
     parachuteJumpers: {}, // anonymous per-device token -> first jump ISO timestamp (the "how many people" count — tokens only: no names, no IPs, no user agents)
     posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts, edited, codeCard? }
@@ -218,6 +231,13 @@ function sanitizeLoadedState(parsed) {
         for (const c of FOUND_US_CHOICES) {
           if (Number.isFinite(parsed.foundUs[c]) && parsed.foundUs[c] >= 0) {
             state.foundUs[c] = Math.floor(parsed.foundUs[c]);
+          }
+        }
+      }
+      if (parsed.appOpens && typeof parsed.appOpens === 'object') {
+        for (const n of APP_OPEN_NAMES) {
+          if (Number.isFinite(parsed.appOpens[n]) && parsed.appOpens[n] >= 0) {
+            state.appOpens[n] = Math.floor(parsed.appOpens[n]);
           }
         }
       }
@@ -385,6 +405,7 @@ function mergeStateSnapshot(incoming) {
   state.friendAdds = Math.max(state.friendAdds, inc.friendAdds);
   state.vrEntries = Math.max(state.vrEntries, inc.vrEntries);
   for (const c of FOUND_US_CHOICES) state.foundUs[c] = Math.max(state.foundUs[c] || 0, inc.foundUs[c] || 0);
+  for (const n of APP_OPEN_NAMES) state.appOpens[n] = Math.max(state.appOpens[n] || 0, inc.appOpens[n] || 0);
   state.parachuteJumps = Math.max(state.parachuteJumps, inc.parachuteJumps);
   for (const a of ['town', 'game']) state.vrAreas[a] = Math.max(state.vrAreas[a] || 0, inc.vrAreas[a] || 0);
   for (const [area, counts] of Object.entries(inc.areas)) {
@@ -1137,6 +1158,7 @@ const server = http.createServer((req, res) => {
       vrEntries: state.vrEntries,
       vrAreas: state.vrAreas,
       foundUs: state.foundUs,
+      appOpens: state.appOpens,
       parachuteJumps: state.parachuteJumps,
       parachutePeople: Object.keys(state.parachuteJumpers).length,
       peopleCount: Object.keys(state.people).length,
@@ -1148,6 +1170,7 @@ const server = http.createServer((req, res) => {
         friendAdds: 'friend requests/adds accepted, platform-wide total',
         vrEntries: 'times somebody actually stepped into VR (town + game together; vrAreas splits the two)',
         foundUs: 'how people found Our Quest — answers to the one question on the door (aggregate counts per choice; nothing about the person is kept)',
+        appOpens: 'how many times each app was opened — one count per open of an app on the All Areas grid (aggregate counts per app; nothing about the person is kept)',
         parachuteJumps: 'Tower parachute jumps that reached the ground, platform-wide total',
         parachutePeople: 'people who have jumped off the Tower (anonymous per-device tokens — one token, one person)',
       },
@@ -2020,6 +2043,43 @@ const server = http.createServer((req, res) => {
       state.lastUpdated = new Date().toISOString();
       saveState();
       sendJson(res, 200, { ok: true, choice, count: state.foundUs[choice], foundUs: state.foundUs });
+    });
+    return;
+  }
+
+  // ---------- per-app open counts (Dec 26, 2026) ----------
+  // POST /app-open { app, deviceId? } — the site fires one of
+  // these each time a visitor opens an app. app must be one of
+  // APP_OPEN_NAMES (the grid's settled display names). The open is
+  // a single +1 in the aggregate appOpens bucket: no name, no
+  // email and no per-device record of the open is kept — the same
+  // counts-only rule as /found-us. deviceId is optional; when it
+  // comes along it only refreshes that device's last-seen time,
+  // exactly like /found-us and /vr.
+  if (req.method === 'POST' && pathname === '/app-open') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const app = cleanField(body.app);
+      if (!app || !APP_OPEN_NAMES.includes(app)) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'app must be one of: ' + APP_OPEN_NAMES.join(', '),
+        });
+        return;
+      }
+      state.appOpens[app] += 1;
+      const deviceId = cleanField(body.deviceId);
+      if (deviceId) state.devices[deviceId] = new Date().toISOString();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, { ok: true, app, count: state.appOpens[app], appOpens: state.appOpens });
     });
     return;
   }
