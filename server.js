@@ -90,6 +90,7 @@ function emptyState() {
     posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts, edited, codeCard? }
     comments: [], // wall comments, oldest first: { id, postId, deviceId, name, text, ts, edited }
     pushSubs: [], // web-push subscriptions: { endpoint, keys: { p256dh, auth }, deviceId?, name? }
+    fcmTokens: [], // Play-app FCM tokens: { token, deviceId?, name?, updatedAt } — the app-side buzz (Play App Buzz build, Dec 26, 2026): same door identity model as pushSubs, keyed by token
     people: {}, // deviceId -> { name, ts } — who has come through the door (name from the door record)
     messages: [], // direct messages, oldest first: { id, from, fromName, to, text, ts, deliveredTs }
     friendReqs: [], // pending friend requests: { id, from, to, note, ts } — declined/withdrawn ones are REMOVED (silent decline)
@@ -150,6 +151,20 @@ function cleanStoredSub(s) {
   // without identity stay valid — they just remain broadcast-only.
   if (typeof s.deviceId === 'string' && s.deviceId) out.deviceId = s.deviceId;
   if (typeof s.name === 'string' && s.name) out.name = s.name;
+  return out;
+}
+
+// Play App Buzz (Dec 26, 2026): an FCM token record, the app-side twin
+// of cleanStoredSub. Identity is optional on the record but required
+// for TARGETED sends (message/call/comment): a token with no deviceId
+// is only ever reached by broadcast sends, exactly like a web-push
+// subscription without identity.
+function cleanStoredFcmToken(t) {
+  if (!t || typeof t !== 'object') return null;
+  if (typeof t.token !== 'string' || !t.token || t.token.length > 512) return null;
+  const out = { token: t.token, updatedAt: new Date().toISOString() };
+  if (typeof t.deviceId === 'string' && t.deviceId) out.deviceId = t.deviceId.slice(0, MAX_FIELD_LEN);
+  if (typeof t.name === 'string' && t.name) out.name = t.name.slice(0, MAX_FIELD_LEN);
   return out;
 }
 
@@ -257,6 +272,9 @@ function sanitizeLoadedState(parsed) {
       }
       if (Array.isArray(parsed.pushSubs)) {
         state.pushSubs = parsed.pushSubs.map(cleanStoredSub).filter(Boolean).slice(-500);
+      }
+      if (Array.isArray(parsed.fcmTokens)) {
+        state.fcmTokens = parsed.fcmTokens.map(cleanStoredFcmToken).filter(Boolean).slice(-500);
       }
       if (parsed.people && typeof parsed.people === 'object') {
         for (const [id, p] of Object.entries(parsed.people)) {
@@ -447,6 +465,9 @@ function mergeStateSnapshot(incoming) {
   const subSeen = new Set(state.pushSubs.map((s) => s.endpoint));
   for (const s of inc.pushSubs) if (s && s.endpoint && !subSeen.has(s.endpoint)) { state.pushSubs.push(s); subSeen.add(s.endpoint); }
   state.pushSubs = state.pushSubs.slice(-500);
+  const fcmSeen = new Set(state.fcmTokens.map((t) => t.token));
+  for (const t of inc.fcmTokens) if (t && t.token && !fcmSeen.has(t.token)) { state.fcmTokens.push(t); fcmSeen.add(t.token); }
+  state.fcmTokens = state.fcmTokens.slice(-500);
   for (const key of ['friends', 'follows', 'blocks', 'dismissals']) {
     for (const [id, list] of Object.entries(inc[key])) {
       const set = new Set(state[key][id] || []);
@@ -841,6 +862,7 @@ function postPayloadText(post) {
 // services. Every attempt is logged, so a buzz can be checked after
 // the fact. Returns a promise for how many phones accepted the buzz.
 function pushPostBuzz(post) {
+  fcmBuzzForPost(post); // Play-app twin (FCM) — fire-and-forget, own targeting + logging
   const targets = state.pushSubs.filter(
     (s) => !(s.deviceId && post.deviceId && s.deviceId === post.deviceId)
   );
@@ -887,6 +909,7 @@ function commentPayloadText(comment) {
 // Fire-and-forget from POST /comment: the comment itself never waits
 // on push services. Every outcome is logged server-side.
 function pushCommentBuzz(comment) {
+  fcmBuzzForComment(comment); // Play-app twin (FCM) — fire-and-forget, own targeting + logging
   const post = state.posts.find((p) => p.id === comment.postId);
   if (!post || !post.deviceId) {
     console.log('[push] comment ' + comment.id + ': post author not on the server (built-in post) — no buzz');
@@ -907,6 +930,237 @@ function pushCommentBuzz(comment) {
       console.log('[push] comment ' + comment.id + ': buzz failed: ' + err.message);
       return 0;
     });
+}
+
+// ---------- Play-app buzz (FCM) — Play App Buzz build, Dec 26, 2026 ----------
+// The Play app is a WebView wrapper, and Android's WebView has no Web
+// Push API — the web buzz above can never reach it. So the app carries
+// Firebase Cloud Messaging: each install registers its FCM token at
+// POST /fcm/register against the same door identity (deviceId + name)
+// as a web-push subscription, and the four buzz paths (/post, /comment,
+// /message, /ring) fan out to FCM tokens alongside web push.
+//
+// Sends use the FCM HTTP v1 API. The service account lives ONLY in the
+// FCM_SERVICE_ACCOUNT_JSON environment variable on the host (the whole
+// JSON as one value) — named here, never valued in code, repo or
+// report, the same rule as VAPID_PRIVATE_JWK. Without it every FCM
+// send quietly no-ops and web push carries on alone.
+//
+// Messages are DATA-ONLY on purpose: the app's OqMessagingService
+// renders each one on its own channel with its settled sound (posts =
+// buzz, messages = doorbell ding-dong, calls = old-fashioned ring).
+// FCM's automatic notification rendering would put everything on one
+// default channel with one default sound — not the settled design.
+
+function fcmServiceAccount() {
+  const raw = process.env.FCM_SERVICE_ACCOUNT_JSON;
+  if (!raw) return null;
+  try {
+    const sa = JSON.parse(raw);
+    if (!sa.client_email || !sa.private_key || !sa.project_id) return null;
+    return sa;
+  } catch (err) {
+    console.error('FCM_SERVICE_ACCOUNT_JSON is set but unusable:', err.message);
+    return null;
+  }
+}
+
+let fcmAccessTokenCache = { token: '', exp: 0 };
+
+// OAuth2 for the service account: a self-signed RS256 JWT exchanged at
+// Google's token endpoint. Node built-ins only, like everything here.
+function fcmAccessToken(sa) {
+  return new Promise((resolve) => {
+    const now = Math.floor(Date.now() / 1000);
+    if (fcmAccessTokenCache.token && fcmAccessTokenCache.exp > now + 60) {
+      return resolve(fcmAccessTokenCache.token);
+    }
+    const header = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const claims = b64url(
+      JSON.stringify({
+        iss: sa.client_email,
+        scope: 'https://www.googleapis.com/auth/firebase.messaging',
+        aud: 'https://oauth2.googleapis.com/token',
+        iat: now,
+        exp: now + 3600,
+      })
+    );
+    const signingInput = header + '.' + claims;
+    let sig;
+    try {
+      sig = crypto.sign('sha256', Buffer.from(signingInput), sa.private_key);
+    } catch (err) {
+      console.log('[fcm] service-account key unusable: ' + err.message);
+      return resolve('');
+    }
+    const jwt = signingInput + '.' + b64url(sig);
+    const body =
+      'grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=' +
+      encodeURIComponent(jwt);
+    const req = https.request(
+      'https://oauth2.googleapis.com/token',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Content-Length': Buffer.byteLength(body),
+        },
+        timeout: 10000,
+      },
+      (resp) => {
+        let data = '';
+        resp.on('data', (c) => { data += c; });
+        resp.on('end', () => {
+          try {
+            const parsed = JSON.parse(data);
+            if (parsed.access_token) {
+              fcmAccessTokenCache = {
+                token: parsed.access_token,
+                exp: now + (Number(parsed.expires_in) || 3600),
+              };
+              return resolve(parsed.access_token);
+            }
+          } catch (err) { /* fall through to the log below */ }
+          console.log('[fcm] access-token exchange failed (HTTP ' + resp.statusCode + ')');
+          resolve('');
+        });
+      }
+    );
+    req.on('error', (err) => {
+      console.log('[fcm] access-token exchange error: ' + err.message);
+      resolve('');
+    });
+    req.on('timeout', () => { req.destroy(); resolve(''); });
+    req.write(body);
+    req.end();
+  });
+}
+
+// One data message to one token. Answers 'ok' | 'gone' (token dead —
+// prune it, the FCM twin of the 404/410 web-push prune) | 'fail'.
+function fcmSendOne(sa, accessToken, token, data) {
+  const payload = JSON.stringify({
+    message: {
+      token,
+      data,
+      android: { priority: 'HIGH', ttl: data.type === 'call' ? '60s' : '3600s' },
+    },
+  });
+  return new Promise((resolve) => {
+    const req = https.request(
+      'https://fcm.googleapis.com/v1/projects/' + sa.project_id + '/messages:send',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + accessToken,
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+        },
+        timeout: 10000,
+      },
+      (resp) => {
+        let body = '';
+        resp.on('data', (c) => { body += c; });
+        resp.on('end', () => {
+          if (resp.statusCode >= 200 && resp.statusCode < 300) return resolve('ok');
+          if (resp.statusCode === 404 || body.includes('UNREGISTERED')) return resolve('gone');
+          resolve('fail');
+        });
+      }
+    );
+    req.on('error', () => resolve('fail'));
+    req.on('timeout', () => { req.destroy(); resolve('fail'); });
+    req.write(payload);
+    req.end();
+  });
+}
+
+// Fan one payload out to a list of token records, pruning dead ones.
+// Returns how many FCM accepted. No-ops to 0 when FCM is not configured.
+async function fcmFanout(list, data) {
+  const sa = fcmServiceAccount();
+  if (!sa || !list.length) return 0;
+  const accessToken = await fcmAccessToken(sa);
+  if (!accessToken) return 0;
+  const results = await Promise.all(list.map((t) => fcmSendOne(sa, accessToken, t.token, data)));
+  let sent = 0;
+  let changed = false;
+  results.forEach((r, i) => {
+    if (r === 'ok') sent += 1;
+    if (r === 'gone') {
+      const ix = state.fcmTokens.indexOf(list[i]);
+      if (ix >= 0) state.fcmTokens[ix] = null;
+      changed = true;
+    }
+  });
+  if (changed) {
+    state.fcmTokens = state.fcmTokens.filter(Boolean);
+    saveState();
+  }
+  return sent;
+}
+
+// The app's data contract is the web payload's own words, flattened to
+// strings (FCM data rule) plus the deep-link target: calls carry
+// "#oqcall=<name>" — the same deep link the web worker's call branch
+// uses — everything else lands on the wall (empty target).
+function fcmDataFromPayload(payloadText, target) {
+  let p = {};
+  try { p = JSON.parse(payloadText); } catch (err) { /* defaults below */ }
+  const data = {
+    type: typeof p.type === 'string' ? p.type : 'post',
+    title: typeof p.title === 'string' ? p.title : 'Our Quest',
+    body: typeof p.body === 'string' ? p.body : '',
+    target: target || '',
+  };
+  if (typeof p.name === 'string') data.name = p.name;
+  return data;
+}
+
+// Fire-and-forget mirrors of the four web-push buzzes. Each re-does
+// its own targeting against state.fcmTokens so the web-push path is
+// untouched, and each logs its outcome like the web path does.
+function fcmBuzzForPost(post) {
+  const targets = state.fcmTokens.filter(
+    (t) => !(t.deviceId && post.deviceId && t.deviceId === post.deviceId)
+  );
+  if (!targets.length) return;
+  fcmFanout(targets, fcmDataFromPayload(postPayloadText(post), ''))
+    .then((sent) => {
+      console.log('[fcm] post ' + post.id + ': buzzed ' + sent + ' of ' + targets.length + ' app phones');
+    })
+    .catch((err) => {
+      console.log('[fcm] post ' + post.id + ': buzz failed: ' + err.message);
+    });
+}
+
+function fcmBuzzForComment(comment) {
+  const post = state.posts.find((p) => p.id === comment.postId);
+  if (!post || !post.deviceId) return; // built-in post: nobody to buzz (same as web)
+  if (post.deviceId === comment.deviceId) return; // own post: no buzz (same as web)
+  const targets = state.fcmTokens.filter((t) => t.deviceId && t.deviceId === post.deviceId);
+  if (!targets.length) return;
+  fcmFanout(targets, fcmDataFromPayload(commentPayloadText(comment), ''))
+    .then((sent) => {
+      console.log('[fcm] comment ' + comment.id + ': buzzed ' + sent + ' of the post author\'s app phones');
+    })
+    .catch((err) => {
+      console.log('[fcm] comment ' + comment.id + ': buzz failed: ' + err.message);
+    });
+}
+
+// Targeted: only the named person's app phones (messages, aimed calls).
+function fcmBuzzTo(deviceId, payloadText, target) {
+  const mine = state.fcmTokens.filter((t) => t.deviceId && t.deviceId === deviceId);
+  if (!mine.length) return;
+  fcmFanout(mine, fcmDataFromPayload(payloadText, target)).catch(() => {});
+}
+
+// Broadcast call (no "to" — the town model, mirroring pushBuzzAll).
+function fcmBuzzAllCall(name, pic, shape) {
+  if (!state.fcmTokens.length) return;
+  const target = '#oqcall=' + encodeURIComponent(name);
+  fcmFanout(state.fcmTokens.slice(), fcmDataFromPayload(callPayloadText(name, pic, shape), target)).catch(() => {});
 }
 
 // ---------- live ring channel (Server-Sent Events) ----------
@@ -1800,6 +2054,68 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // POST /fcm/register { token, deviceId?, name? } — a Play-app install
+  // hands in its FCM token against its door identity (Play App Buzz,
+  // Dec 26, 2026). The app-side twin of /push/subscribe: upsert by
+  // token, so a re-register (token refresh, identity arriving after
+  // the token) replaces the old record instead of doubling it. Tokens
+  // persist in data.json and ride the safety net like subscriptions.
+  if (req.method === 'POST' && pathname === '/fcm/register') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const rec = cleanStoredFcmToken(body);
+      if (!rec) {
+        sendJson(res, 400, { ok: false, error: 'token is required (string, max 512 chars)' });
+        return;
+      }
+      const existing = state.fcmTokens.findIndex((t) => t.token === rec.token);
+      if (existing >= 0) state.fcmTokens[existing] = rec;
+      else state.fcmTokens.push(rec);
+      while (state.fcmTokens.length > 500) state.fcmTokens.shift();
+      state.lastUpdated = new Date().toISOString();
+      saveState();
+      sendJson(res, 200, { ok: true, tokens: state.fcmTokens.length });
+    });
+    return;
+  }
+
+  // POST /fcm/unregister { token } — the other half of /fcm/register:
+  // an install that turns app notifications off (or is signed out of
+  // the door) hands its token back. Unknown token = quiet 200.
+  if (req.method === 'POST' && pathname === '/fcm/unregister') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') {
+        sendJson(res, 413, { ok: false, error: 'body too large' });
+        return;
+      }
+      if (err) {
+        sendJson(res, 400, { ok: false, error: err });
+        return;
+      }
+      const token = body && typeof body.token === 'string' ? body.token : '';
+      if (!token) {
+        sendJson(res, 400, { ok: false, error: 'token is required' });
+        return;
+      }
+      const before = state.fcmTokens.length;
+      state.fcmTokens = state.fcmTokens.filter((t) => t.token !== token);
+      const removed = before - state.fcmTokens.length;
+      if (removed) {
+        state.lastUpdated = new Date().toISOString();
+        saveState();
+      }
+      sendJson(res, 200, { ok: true, removed, tokens: state.fcmTokens.length });
+    });
+    return;
+  }
+
   // POST /push/decline { name } — the service worker's Decline button posts
   // here. Broadcast a ring-end down every open page's stream so a page that
   // is showing the ring stops. (No deviceId: a decline comes from a phone
@@ -1891,6 +2207,11 @@ const server = http.createServer((req, res) => {
         // Targeted when the caller named who they are calling ("to"):
         // only THAT person's subscribed phones buzz. With no "to" the
         // town broadcast stands (legacy callers).
+        // Play-app twin (FCM): aimed calls ring only the callee's app
+        // phones, untargeted calls ring every app phone — same shape
+        // as the web buzz, with the #oqcall= deep link the page hears.
+        if (to) fcmBuzzTo(to, callPayloadText(name, fromPic, fromShape), '#oqcall=' + encodeURIComponent(name));
+        else fcmBuzzAllCall(name, fromPic, fromShape);
         const buzz = to ? pushBuzzTo(to, callPayloadText(name, fromPic, fromShape)) : pushBuzzAll(name, fromPic, fromShape);
         buzz
           .then((buzzed) => sendJson(res, 200, { ok: true, delivered, buzzed }))
@@ -2016,6 +2337,7 @@ const server = http.createServer((req, res) => {
         title: 'Our Quest — new message from ' + fromName,
         body: text.length > 120 ? text.slice(0, 117) + '...' : text,
       });
+      fcmBuzzTo(to, payload, ''); // Play-app twin (FCM) — recipient's app phones only
       pushBuzzTo(to, payload)
         .then((buzzed) => sendJson(res, 200, { ok: true, message: msg, live, buzzed }))
         .catch(() => sendJson(res, 200, { ok: true, message: msg, live, buzzed: 0 }));
