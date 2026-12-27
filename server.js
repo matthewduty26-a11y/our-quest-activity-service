@@ -473,6 +473,33 @@ function sendJson(res, status, obj) {
   res.end(body);
 }
 
+// Speed Cuts Round 3 (2026-12-26): conditional reads. GET /totals,
+// GET /posts and GET /comments are read-only and are re-read constantly
+// by the site (and now stale-while-revalidate-cached by its service
+// worker). Answer them with a strong ETag and a short freshness window
+// so an unchanged revalidation is a ~200-byte 304 instead of the full
+// body. Writes and every other route keep going through sendJson and
+// are untouched. Presence inside /totals can lag by the 30-second
+// window at most; posts and comments change on human timescales.
+function sendJsonRead(req, res, obj) {
+  const body = JSON.stringify(obj);
+  const etag = '"' + crypto.createHash('sha1').update(body).digest('hex') + '"';
+  const headers = {
+    'Cache-Control': 'private, max-age=30, stale-while-revalidate=60',
+    'ETag': etag,
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+  };
+  if (req.headers['if-none-match'] === etag) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  res.writeHead(200, Object.assign({ 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }, headers));
+  res.end(body);
+}
+
 function cleanField(value) {
   if (typeof value !== 'string') return null;
   const v = value.trim();
@@ -1240,7 +1267,7 @@ const server = http.createServer((req, res) => {
 
   if (req.method === 'GET' && pathname === '/totals') {
     const now = roomsNow();
-    sendJson(res, 200, {
+    sendJsonRead(req, res, {
       totals: state.totals,
       areas: state.areas,
       deviceCount: Object.keys(state.devices).length,
@@ -1433,7 +1460,7 @@ const server = http.createServer((req, res) => {
 
   if (req.method === 'GET' && pathname === '/posts') {
     const posts = state.posts.slice(-POSTS_RETURNED).reverse().map(publicPost);
-    sendJson(res, 200, { ok: true, posts, count: posts.length });
+    sendJsonRead(req, res, { ok: true, posts, count: posts.length });
     return;
   }
 
@@ -1498,7 +1525,7 @@ const server = http.createServer((req, res) => {
     const postId = url.searchParams.get('postId');
     if (postId) {
       const comments = state.comments.filter((c) => c.postId === postId);
-      sendJson(res, 200, { ok: true, postId, comments, count: comments.length });
+      sendJsonRead(req, res, { ok: true, postId, comments, count: comments.length });
       return;
     }
     // No postId: a map of postId -> comments (oldest first per thread),
@@ -1508,7 +1535,7 @@ const server = http.createServer((req, res) => {
       if (!commentsByPost[c.postId]) commentsByPost[c.postId] = [];
       commentsByPost[c.postId].push(c);
     }
-    sendJson(res, 200, { ok: true, commentsByPost });
+    sendJsonRead(req, res, { ok: true, commentsByPost });
     return;
   }
 
