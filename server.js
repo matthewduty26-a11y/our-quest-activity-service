@@ -491,7 +491,9 @@ function sendJsonRead(req, res, obj) {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
   };
-  if (req.headers['if-none-match'] === etag) {
+  const inm = req.headers['if-none-match'];
+  const inmHit = typeof inm === 'string' && inm.split(',').some((t) => { const v = t.trim(); return v === '*' || v.replace(/^W\//, '') === etag; });
+  if (inmHit) {
     res.writeHead(304, headers);
     res.end();
     return;
