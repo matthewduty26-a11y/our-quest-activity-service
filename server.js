@@ -932,6 +932,83 @@ function pushCommentBuzz(comment) {
     });
 }
 
+// ---------- the friend-add buzz (Dec 26, 2026) ----------
+// Matthew's order (Dec 26, 23:07): "Put a special sound for that
+// too" — a friend add gets its OWN sound, the friend chime (the
+// Glad-You're-Here chime, in-page in assets/oq-friend-chime.js),
+// next to posts = buzz, messages = doorbell ding-dong and calls =
+// the old-fashioned ring. On the web, the sound a phone makes for
+// a push is the phone's own notification sound — the same honest
+// limit as the post and comment buzzes; what this server controls
+// is the words and the type:'friend' contract with the root
+// oq-sw.js (its friend branch shows the buzz under its own tag)
+// and with the app (the FCM twins below carry the same type).
+// Two moments count as "a friend add happened" for the person who
+// is NOT the one acting:
+//   - a friend request lands for you (POST /friends/request) —
+//     buzzes only the person asked, never the asker;
+//   - your request is accepted (POST /friends/respond, accept) —
+//     buzzes only the person who asked, never the accepter.
+// Fire-and-forget from both handlers, exactly like the post and
+// comment buzzes: the request/accept itself never waits on push.
+
+function friendRequestPayloadText(request) {
+  const from = personInfo(request.from);
+  const name = from && from.name ? from.name : 'Someone';
+  return JSON.stringify({
+    type: 'friend',
+    name: name,
+    title: 'New friend request',
+    body: name + ' wants to be your mate on Our Quest.',
+  });
+}
+
+// Fire-and-forget from POST /friends/request, after the request is
+// saved. Every outcome is logged server-side.
+function pushFriendRequestBuzz(request) {
+  fcmBuzzForFriendRequest(request); // Play-app twin (FCM) — fire-and-forget, own targeting + logging
+  return pushBuzzTo(request.to, friendRequestPayloadText(request))
+    .then((sent) => {
+      console.log(
+        '[push] friend request ' + request.id + ': buzzed ' + sent + ' of the subscribed phones of the person asked'
+      );
+      return sent;
+    })
+    .catch((err) => {
+      console.log('[push] friend request ' + request.id + ': buzz failed: ' + err.message);
+      return 0;
+    });
+}
+
+function friendAcceptedPayloadText(request, accepter) {
+  const by = personInfo(accepter);
+  const name = by && by.name ? by.name : 'Someone';
+  return JSON.stringify({
+    type: 'friend',
+    name: name,
+    title: 'You have a new mate',
+    body: name + ' accepted your friend request. You are mates now.',
+  });
+}
+
+// Fire-and-forget from POST /friends/respond (accept only — a
+// decline stays silent, exactly as it already is everywhere else:
+// the sender is never told no). Every outcome is logged.
+function pushFriendAcceptedBuzz(request, accepter) {
+  fcmBuzzForFriendAccepted(request, accepter); // Play-app twin (FCM) — fire-and-forget, own targeting + logging
+  return pushBuzzTo(request.from, friendAcceptedPayloadText(request, accepter))
+    .then((sent) => {
+      console.log(
+        '[push] friend accepted ' + request.id + ': buzzed ' + sent + ' of the subscribed phones of the person who asked'
+      );
+      return sent;
+    })
+    .catch((err) => {
+      console.log('[push] friend accepted ' + request.id + ': buzz failed: ' + err.message);
+      return 0;
+    });
+}
+
 // ---------- Play-app buzz (FCM) — Play App Buzz build, Dec 26, 2026 ----------
 // The Play app is a WebView wrapper, and Android's WebView has no Web
 // Push API — the web buzz above can never reach it. So the app carries
@@ -1146,6 +1223,37 @@ function fcmBuzzForComment(comment) {
     })
     .catch((err) => {
       console.log('[fcm] comment ' + comment.id + ': buzz failed: ' + err.message);
+    });
+}
+
+// Friend-add twins (Dec 26, 2026). Same targeting as the web-push
+// friend buzzes above, against state.fcmTokens. Honest note on
+// the app side: OqNotifications.showBuzz sends any type it does
+// not know to the Posts channel, so until a later app build gives
+// type 'friend' its own channel carrying the friend chime, the
+// app renders a friend buzz as a Posts-channel buzz with these
+// same words — it is never dropped.
+function fcmBuzzForFriendRequest(request) {
+  const targets = state.fcmTokens.filter((t) => t.deviceId && t.deviceId === request.to);
+  if (!targets.length) return;
+  fcmFanout(targets, fcmDataFromPayload(friendRequestPayloadText(request), ''))
+    .then((sent) => {
+      console.log('[fcm] friend request ' + request.id + ': buzzed ' + sent + ' of the app phones of the person asked');
+    })
+    .catch((err) => {
+      console.log('[fcm] friend request ' + request.id + ': buzz failed: ' + err.message);
+    });
+}
+
+function fcmBuzzForFriendAccepted(request, accepter) {
+  const targets = state.fcmTokens.filter((t) => t.deviceId && t.deviceId === request.from);
+  if (!targets.length) return;
+  fcmFanout(targets, fcmDataFromPayload(friendAcceptedPayloadText(request, accepter), ''))
+    .then((sent) => {
+      console.log('[fcm] friend accepted ' + request.id + ': buzzed ' + sent + ' of the app phones of the person who asked');
+    })
+    .catch((err) => {
+      console.log('[fcm] friend accepted ' + request.id + ': buzz failed: ' + err.message);
     });
 }
 
@@ -2751,6 +2859,7 @@ const server = http.createServer((req, res) => {
       state.lastUpdated = new Date().toISOString();
       saveState();
       sseDeliver(to, 'friend-request', { from: personInfo(deviceId), note, ts: request.ts });
+      pushFriendRequestBuzz(request); // the friend-add buzz (Dec 26) — fire-and-forget
       sendJson(res, 200, { ok: true, request: { id: request.id, to: target, note, ts: request.ts } });
     });
     return;
@@ -2835,6 +2944,7 @@ const server = http.createServer((req, res) => {
         state.lastUpdated = new Date().toISOString();
         saveState();
         sseDeliver(request.from, 'friend-accepted', { by: personInfo(deviceId), ts: new Date().toISOString() });
+        pushFriendAcceptedBuzz(request, deviceId); // the friend-add buzz (Dec 26) — fire-and-forget
         sendJson(res, 200, { ok: true, accepted: true, friend: personInfo(request.from), friendAdds: state.friendAdds });
       } else {
         recordOutcome(request.from, 'declined');
