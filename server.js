@@ -103,7 +103,7 @@ function emptyState() {
     pushSubs: [], // web-push subscriptions: { endpoint, keys: { p256dh, auth }, deviceId?, name? }
     fcmTokens: [], // Play-app FCM tokens: { token, deviceId?, name?, updatedAt } — the app-side buzz (Play App Buzz build, Dec 26, 2026): same door identity model as pushSubs, keyed by token
     people: {}, // deviceId -> { name, ts } — who has come through the door (name from the door record)
-    profiles: {}, // profile-spot records, keyed by the sign-in identifier ("email:<lowercased>" or "phone:<digits>") -> { name, pic, age, status, about, figure, updatedAt } (Dec 27, 2026). The key is the person's own email/phone: it stays on the server and is never handed back — /profile answers carry the profile fields only.
+    profiles: {}, // profile-spot records, keyed by the sign-in identifier ("email:<lowercased>" or "phone:<digits>") -> { name, pic, age, status, about, figure, share, pub, updatedAt } (Dec 27, 2026; share + pub added later the same morning for the wall sharing option). The key is the person's own email/phone: it stays on the server and is never handed back — /profile answers carry the profile fields only.
     messages: [], // direct messages, oldest first: { id, from, fromName, to, text, ts, deliveredTs }
     friendReqs: [], // pending friend requests: { id, from, to, note, ts } — declined/withdrawn ones are REMOVED (silent decline)
     reqOutcomes: {}, // deviceId -> last 20 request outcomes [{ ts, outcome }] — only for the slow-down rule, never shown to anyone
@@ -215,6 +215,13 @@ function cleanProfile(p) {
     status: '',
     about: typeof p.about === 'string' ? p.about.trim().slice(0, MAX_PROFILE_ABOUT_LEN) : '',
     figure: typeof p.figure === 'string' && /^[a-z0-9-]{1,32}$/.test(p.figure) ? p.figure : '',
+    // Wall sharing (Dec 27, 02:43 — Matthew: "They have the option if
+    // they want to be shared on the wall"): opt-in only, default off.
+    share: p.share === true,
+    // A random public handle for the wall card, assigned by the save
+    // route when sharing is on. It is NOT derived from the identifier
+    // and reveals nothing about it.
+    pub: typeof p.pub === 'string' && /^[a-f0-9]{12}$/.test(p.pub) ? p.pub : '',
     updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : '',
   };
   if (typeof out.pic === 'string' && out.pic.length > MAX_PROFILE_PIC_LEN) out.pic = '';
@@ -223,6 +230,12 @@ function cleanProfile(p) {
   if (typeof age === 'number' && Number.isFinite(age) && age >= 1 && age <= 120) out.age = Math.floor(age);
   if (typeof p.status === 'string' && PROFILE_STATUSES.includes(p.status)) out.status = p.status;
   return out;
+}
+
+// The wall card's public handle: twelve random hex characters,
+// assigned once and kept across saves (see /profile/save).
+function newProfilePub() {
+  return crypto.randomBytes(6).toString('hex');
 }
 
 function cleanStoredMessage(m) {
@@ -3263,9 +3276,13 @@ const server = http.createServer((req, res) => {
   //   POST /profile/save { kind, id, profile: { name, pic, age, status, about, figure } }
   // Answers carry the profile fields ONLY — never the identifier, never
   // the storage key (his settled rule: emails and phone numbers are
-  // never shown anywhere). There is deliberately no list or lookup
-  // route: a person can only read or write the profile of the
-  // identifier they signed in with.
+  // never shown anywhere). A person can only read or write the profile
+  // of the identifier they signed in with. The ONE list route is
+  // /profile/shared (added Dec 27, 02:43 for the wall sharing option):
+  // it hands out ONLY the profiles whose owners turned sharing on,
+  // and only their public face — name, picture, status, about line,
+  // figure, and the random public handle. No identifier, no key, no
+  // age, and nothing at all for anybody who didn't opt in.
   if (req.method === 'POST' && pathname === '/profile/get') {
     readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
       if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
@@ -3289,10 +3306,37 @@ const server = http.createServer((req, res) => {
         return;
       }
       const rec = cleanProfile(body.profile);
+      // The public handle survives saves: keep the one already on the
+      // record, and mint one the first time sharing is turned on.
+      const prev = state.profiles[key];
+      if (!rec.pub && prev && prev.pub) rec.pub = prev.pub;
+      if (rec.share && !rec.pub) rec.pub = newProfilePub();
       rec.updatedAt = new Date().toISOString();
       state.profiles[key] = rec;
       saveState();
       sendJson(res, 200, { ok: true, profile: rec });
+    });
+    return;
+  }
+
+  // Wall sharing (Dec 27, 02:43 — Matthew: "They have the option if
+  // they want to be shared on the wall"). POST /profile/shared ->
+  // { ok, profiles: [...] }: every profile whose owner turned the
+  // share option on, most recently updated first, public face only
+  // (pub, name, pic, status, about, figure, updatedAt). A profile
+  // with no name has nothing to show and is skipped. Opted-out and
+  // never-saved profiles simply do not exist here.
+  if (req.method === 'POST' && pathname === '/profile/shared') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const out = [];
+      for (const rec of Object.values(state.profiles)) {
+        if (!rec || rec.share !== true || !rec.name) continue;
+        out.push({ pub: rec.pub || '', name: rec.name, pic: rec.pic || '', status: rec.status || '', about: rec.about || '', figure: rec.figure || '', updatedAt: rec.updatedAt || '' });
+      }
+      out.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+      sendJson(res, 200, { ok: true, profiles: out.slice(0, 60) });
     });
     return;
   }
