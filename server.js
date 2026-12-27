@@ -73,6 +73,13 @@ const MAX_PROFILE_PIC_LEN = 140000; // chars; a 256px photo fits with room to sp
 const MAX_PROFILE_NAME_LEN = 80;
 const MAX_PROFILE_ABOUT_LEN = 300;
 const PROFILE_STATUSES = ['Single', 'In a relationship', 'Married', "It's complicated"];
+const MAX_PROFILE_TOWN_LEN = 60;
+// Where-you're-from (Dec 27, 2026 — Matthew on the call: "Make sure
+// they gotta put their state in", town written by the person). The
+// state is only ever one of these — the fifty states plus one line
+// for everybody outside the US; anything else is cleaned to blank.
+// The list mirrors STATES in assets/oq-profile.js exactly.
+const PROFILE_STATES = ['Alabama', 'Alaska', 'Arizona', 'Arkansas', 'California', 'Colorado', 'Connecticut', 'Delaware', 'Florida', 'Georgia', 'Hawaii', 'Idaho', 'Illinois', 'Indiana', 'Iowa', 'Kansas', 'Kentucky', 'Louisiana', 'Maine', 'Maryland', 'Massachusetts', 'Michigan', 'Minnesota', 'Mississippi', 'Missouri', 'Montana', 'Nebraska', 'Nevada', 'New Hampshire', 'New Jersey', 'New Mexico', 'New York', 'North Carolina', 'North Dakota', 'Ohio', 'Oklahoma', 'Oregon', 'Pennsylvania', 'Rhode Island', 'South Carolina', 'South Dakota', 'Tennessee', 'Texas', 'Utah', 'Vermont', 'Virginia', 'Washington', 'West Virginia', 'Wisconsin', 'Wyoming', 'Outside the US'];
 // The profile shapes the platform already offers (oqDotShape in the site):
 const PERSON_SHAPES = new Set(['circle', 'square', 'star', 'heart', 'diamond', 'triangle']);
 // The ringtone ids the site's Sounds screen offers (ringtone library,
@@ -103,7 +110,7 @@ function emptyState() {
     pushSubs: [], // web-push subscriptions: { endpoint, keys: { p256dh, auth }, deviceId?, name? }
     fcmTokens: [], // Play-app FCM tokens: { token, deviceId?, name?, updatedAt } — the app-side buzz (Play App Buzz build, Dec 26, 2026): same door identity model as pushSubs, keyed by token
     people: {}, // deviceId -> { name, ts } — who has come through the door (name from the door record)
-    profiles: {}, // profile-spot records, keyed by the sign-in identifier ("email:<lowercased>" or "phone:<digits>") -> { name, pic, age, status, about, figure, share, pub, updatedAt } (Dec 27, 2026; share + pub added later the same morning for the wall sharing option). The key is the person's own email/phone: it stays on the server and is never handed back — /profile answers carry the profile fields only.
+    profiles: {}, // profile-spot records, keyed by the sign-in identifier ("email:<lowercased>" or "phone:<digits>") -> { name, pic, age, status, about, figure, share, pub, state, town, updatedAt } (Dec 27, 2026; share + pub added later the same morning for the wall sharing option; state + town added the same morning for the where-you're-from line). The key is the person's own email/phone: it stays on the server and is never handed back — /profile answers carry the profile fields only.
     messages: [], // direct messages, oldest first: { id, from, fromName, to, text, ts, deliveredTs }
     friendReqs: [], // pending friend requests: { id, from, to, note, ts } — declined/withdrawn ones are REMOVED (silent decline)
     reqOutcomes: {}, // deviceId -> last 20 request outcomes [{ ts, outcome }] — only for the slow-down rule, never shown to anyone
@@ -117,6 +124,49 @@ function emptyState() {
     lastUpdated: null,
     startedAt: new Date().toISOString(),
   };
+}
+
+
+// Wall shorts-by-link (Dec 27, 2026): a signed-in person posts a link to a
+// short on another platform; the post carries { provider, id, url, tall?, kind? }.
+// The server NEVER trusts the client's shape: provider and id must match the
+// provider's real patterns, and the url is rebuilt canonically unless the
+// supplied one is an https URL on that provider's own host carrying the
+// same id. Anything else simply doesn't ride — the post itself still posts.
+const SHORT_YT_ID = /^[A-Za-z0-9_-]{6,20}$/;
+const SHORT_TT_ID = /^\d{8,25}$/;
+const SHORT_IG_ID = /^[A-Za-z0-9_.-]{5,40}$/;
+function cleanShortLink(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const provider = typeof value.provider === 'string' ? value.provider : '';
+  const id = typeof value.id === 'string' ? value.id : '';
+  const urlIn = typeof value.url === 'string' ? value.url : '';
+  if (urlIn.length > 500) return null;
+  if (provider === 'youtube') {
+    if (!SHORT_YT_ID.test(id)) return null;
+    let url = 'https://www.youtube.com/watch?v=' + id;
+    if (urlIn.startsWith('https://') && /(youtube\.com|youtu\.be)\//.test(urlIn) && urlIn.includes(id)) url = urlIn;
+    return { provider, id, url, tall: value.tall ? 1 : 0 };
+  }
+  if (provider === 'tiktok') {
+    if (!SHORT_TT_ID.test(id)) return null;
+    let url = 'https://www.tiktok.com/embed/v2/' + id;
+    if (urlIn.startsWith('https://') && /tiktok\.com\//.test(urlIn) && urlIn.includes('/video/' + id)) url = urlIn;
+    return { provider, id, url, tall: 1 };
+  }
+  if (provider === 'instagram') {
+    if (!SHORT_IG_ID.test(id)) return null;
+    const kind = value.kind === 'p' ? 'p' : 'reel';
+    let url = 'https://www.instagram.com/' + kind + '/' + id + '/';
+    if (urlIn.startsWith('https://') && /instagram\.com\//.test(urlIn) && urlIn.includes('/' + id)) url = urlIn;
+    return { provider, id, kind, url, tall: 1 };
+  }
+  if (provider === 'facebook') {
+    if (!/^https:\/\/(www\.|m\.|web\.)?facebook\.com\//.test(urlIn) && !/^https:\/\/fb\.watch\//.test(urlIn)) return null;
+    if (!/\/(videos|watch|reel|reels)\b/.test(urlIn) && !/watch\?v=/.test(urlIn) && !/^https:\/\/fb\.watch\//.test(urlIn)) return null;
+    return { provider, id: id.slice(0, 40), url: urlIn, tall: 0 };
+  }
+  return null;
 }
 
 function cleanStoredPost(p) {
@@ -135,6 +185,8 @@ function cleanStoredPost(p) {
   // older/newer build with different limits) drops off, never corrupts.
   const cc = cleanCodeCard(p.codeCard);
   if (cc) out.codeCard = cc;
+  const sh = cleanShortLink(p.short);
+  if (sh) out.short = sh;
   return out;
 }
 
@@ -218,6 +270,12 @@ function cleanProfile(p) {
     // Wall sharing (Dec 27, 02:43 — Matthew: "They have the option if
     // they want to be shared on the wall"): opt-in only, default off.
     share: p.share === true,
+    // Where you're from (Dec 27, 2026): the state is a pick from
+    // PROFILE_STATES only — anything else cleans to blank, never
+    // stored. The town is the person's own writing: trimmed, control
+    // characters stripped, capped like the other short fields.
+    state: typeof p.state === 'string' && PROFILE_STATES.includes(p.state) ? p.state : '',
+    town: typeof p.town === 'string' ? p.town.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, MAX_PROFILE_TOWN_LEN) : '',
     // A random public handle for the wall card, assigned by the save
     // route when sharing is on. It is NOT derived from the identifier
     // and reveals nothing about it.
@@ -744,6 +802,11 @@ function publicPost(p) {
   // Only posts that carry a card grow the extra key — every other post
   // serializes exactly as it did before code cards existed.
   if (p.codeCard) out.codeCard = { label: p.codeCard.label, code: p.codeCard.code };
+  if (p.short) {
+    const sh = { provider: p.short.provider, id: p.short.id, url: p.short.url, tall: p.short.tall ? 1 : 0 };
+    if (p.short.kind) sh.kind = p.short.kind;
+    out.short = sh;
+  }
   return out;
 }
 
@@ -1873,7 +1936,10 @@ const server = http.createServer((req, res) => {
         return;
       }
       const text = cleanText(body.text);
-      if (!text) {
+      // Shorts-by-link: a post with a valid short link may carry no words —
+      // the short IS the post. A wordless post with no short still 400s.
+      const shortLink = cleanShortLink(body.short);
+      if (!text && !shortLink) {
         sendJson(res, 400, {
           ok: false,
           error: 'text is required (non-empty string, max ' + MAX_TEXT_LEN + ' chars)',
@@ -1885,7 +1951,7 @@ const server = http.createServer((req, res) => {
         id: makeId('p_'),
         deviceId,
         name: cleanField(body.name) || 'Anonymous',
-        text,
+        text: text || '', 
         ts: cleanTs(body.ts) || new Date().toISOString(),
         edited: null, // set to an ISO timestamp by POST /post/edit
       };
@@ -1893,6 +1959,7 @@ const server = http.createServer((req, res) => {
       // oversized card simply doesn't ride — the post itself still posts.
       const codeCard = cleanCodeCard(body.codeCard);
       if (codeCard) post.codeCard = codeCard;
+      if (shortLink) post.short = shortLink;
       state.posts.push(post);
       while (state.posts.length > MAX_POSTS_STORED) state.posts.shift();
       state.devices[deviceId] = new Date().toISOString();
@@ -3273,7 +3340,7 @@ const server = http.createServer((req, res) => {
   // to the email you sign in with). Two routes, both POST so the
   // identifier rides in the body, never in a URL:
   //   POST /profile/get  { kind: "email"|"phone", id } -> { ok, profile|null }
-  //   POST /profile/save { kind, id, profile: { name, pic, age, status, about, figure } }
+  //   POST /profile/save { kind, id, profile: { name, pic, age, status, about, figure, state, town } }
   // Answers carry the profile fields ONLY — never the identifier, never
   // the storage key (his settled rule: emails and phone numbers are
   // never shown anywhere). A person can only read or write the profile
@@ -3281,8 +3348,8 @@ const server = http.createServer((req, res) => {
   // /profile/shared (added Dec 27, 02:43 for the wall sharing option):
   // it hands out ONLY the profiles whose owners turned sharing on,
   // and only their public face — name, picture, status, about line,
-  // figure, and the random public handle. No identifier, no key, no
-  // age, and nothing at all for anybody who didn't opt in.
+  // figure, town, state, and the random public handle. No identifier,
+  // no key, no age, and nothing at all for anybody who didn't opt in.
   if (req.method === 'POST' && pathname === '/profile/get') {
     readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
       if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
@@ -3333,10 +3400,33 @@ const server = http.createServer((req, res) => {
       const out = [];
       for (const rec of Object.values(state.profiles)) {
         if (!rec || rec.share !== true || !rec.name) continue;
-        out.push({ pub: rec.pub || '', name: rec.name, pic: rec.pic || '', status: rec.status || '', about: rec.about || '', figure: rec.figure || '', updatedAt: rec.updatedAt || '' });
+        out.push({ pub: rec.pub || '', name: rec.name, pic: rec.pic || '', status: rec.status || '', about: rec.about || '', figure: rec.figure || '', state: rec.state || '', town: rec.town || '', updatedAt: rec.updatedAt || '' });
       }
       out.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
       sendJson(res, 200, { ok: true, profiles: out.slice(0, 60) });
+    });
+    return;
+  }
+
+  // Coverage counts (Dec 27, 2026 — the where-you're-from line feeds
+  // Matthew's US coverage map: a state lights up as people from it
+  // arrive). POST /profile/states -> { ok, total, counts }: how many
+  // saved profiles carry each state, across ALL profiles (not just
+  // the shared ones — the map is about where people come from).
+  // Counts ONLY: no names, no identifiers, no keys, nothing about
+  // any one person. States with nobody yet simply aren't in the map.
+  if (req.method === 'POST' && pathname === '/profile/states') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const counts = {};
+      let total = 0;
+      for (const rec of Object.values(state.profiles)) {
+        if (!rec || !rec.state || !PROFILE_STATES.includes(rec.state)) continue;
+        counts[rec.state] = (counts[rec.state] || 0) + 1;
+        total++;
+      }
+      sendJson(res, 200, { ok: true, total, counts });
     });
     return;
   }
