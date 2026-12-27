@@ -62,6 +62,17 @@ const MAX_CODECARD_CODE_LEN = 20000; // the snippet itself
 // with a max-size post text must still fit. Comments/edits keep the
 // smaller MAX_CONTENT_BODY_BYTES above, exactly as today.
 const MAX_POST_BODY_BYTES = 96 * 1024;
+// Profile spot records (Dec 27, 2026 — Matthew's ruling: "should be an
+// email when you sign in"; everybody gets a spot to build their profile,
+// and the profile rides with the sign-in identifier). A profile picture
+// is a downscaled data URL (the site's own 256px JPEG runs ~15-30 KB of
+// base64), so /profile/save gets a bigger body budget than the event
+// endpoints, and the picture field gets its own cap.
+const MAX_PROFILE_BODY_BYTES = 192 * 1024;
+const MAX_PROFILE_PIC_LEN = 140000; // chars; a 256px photo fits with room to spare
+const MAX_PROFILE_NAME_LEN = 80;
+const MAX_PROFILE_ABOUT_LEN = 300;
+const PROFILE_STATUSES = ['Single', 'In a relationship', 'Married', "It's complicated"];
 // The profile shapes the platform already offers (oqDotShape in the site):
 const PERSON_SHAPES = new Set(['circle', 'square', 'star', 'heart', 'diamond', 'triangle']);
 // The ringtone ids the site's Sounds screen offers (ringtone library,
@@ -92,6 +103,7 @@ function emptyState() {
     pushSubs: [], // web-push subscriptions: { endpoint, keys: { p256dh, auth }, deviceId?, name? }
     fcmTokens: [], // Play-app FCM tokens: { token, deviceId?, name?, updatedAt } — the app-side buzz (Play App Buzz build, Dec 26, 2026): same door identity model as pushSubs, keyed by token
     people: {}, // deviceId -> { name, ts } — who has come through the door (name from the door record)
+    profiles: {}, // profile-spot records, keyed by the sign-in identifier ("email:<lowercased>" or "phone:<digits>") -> { name, pic, age, status, about, figure, updatedAt } (Dec 27, 2026). The key is the person's own email/phone: it stays on the server and is never handed back — /profile answers carry the profile fields only.
     messages: [], // direct messages, oldest first: { id, from, fromName, to, text, ts, deliveredTs }
     friendReqs: [], // pending friend requests: { id, from, to, note, ts } — declined/withdrawn ones are REMOVED (silent decline)
     reqOutcomes: {}, // deviceId -> last 20 request outcomes [{ ts, outcome }] — only for the slow-down rule, never shown to anyone
@@ -165,6 +177,51 @@ function cleanStoredFcmToken(t) {
   const out = { token: t.token, updatedAt: new Date().toISOString() };
   if (typeof t.deviceId === 'string' && t.deviceId) out.deviceId = t.deviceId.slice(0, MAX_FIELD_LEN);
   if (typeof t.name === 'string' && t.name) out.name = t.name.slice(0, MAX_FIELD_LEN);
+  return out;
+}
+
+// Profile spot (Dec 27, 2026): the storage key for a person's profile
+// is their sign-in identifier, normalized so the same person always
+// lands on the same record however they typed it: emails lowercased;
+// phone numbers digits-only, with a leading US "1" dropped. The key
+// itself never leaves the server (see the /profile routes).
+function profileKeyFor(kind, id) {
+  if (typeof id !== 'string') return null;
+  if (kind === 'email') {
+    const v = id.trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v) || v.length > MAX_FIELD_LEN) return null;
+    return 'email:' + v;
+  }
+  if (kind === 'phone') {
+    let d = id.replace(/\D/g, '');
+    if (d.length === 11 && d.charAt(0) === '1') d = d.slice(1);
+    if (!/^[0-9]{7,15}$/.test(d)) return null;
+    return 'phone:' + d;
+  }
+  return null;
+}
+
+// One profile record, cleaned for storage or return. Every field is
+// the person's own choice; blanks stay blank (an unfilled age, status
+// or about simply isn't in the record). Returns null only when the
+// input isn't an object at all — a present-but-invalid field is a 400
+// at the route, never silently stored.
+function cleanProfile(p) {
+  if (!p || typeof p !== 'object') return null;
+  const out = {
+    name: typeof p.name === 'string' ? p.name.trim().slice(0, MAX_PROFILE_NAME_LEN) : '',
+    pic: typeof p.pic === 'string' ? p.pic : '',
+    age: null,
+    status: '',
+    about: typeof p.about === 'string' ? p.about.trim().slice(0, MAX_PROFILE_ABOUT_LEN) : '',
+    figure: typeof p.figure === 'string' && /^[a-z0-9-]{1,32}$/.test(p.figure) ? p.figure : '',
+    updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : '',
+  };
+  if (typeof out.pic === 'string' && out.pic.length > MAX_PROFILE_PIC_LEN) out.pic = '';
+  if (out.pic && !(out.pic.startsWith('data:image/') || out.pic.startsWith('assets/') || out.pic.startsWith('https://'))) out.pic = '';
+  const age = typeof p.age === 'string' && p.age.trim() !== '' ? Number(p.age) : p.age;
+  if (typeof age === 'number' && Number.isFinite(age) && age >= 1 && age <= 120) out.age = Math.floor(age);
+  if (typeof p.status === 'string' && PROFILE_STATUSES.includes(p.status)) out.status = p.status;
   return out;
 }
 
@@ -290,6 +347,16 @@ function sanitizeLoadedState(parsed) {
               ts: typeof p.ts === 'string' ? p.ts : null,
             };
           }
+        }
+      }
+      if (parsed.profiles && typeof parsed.profiles === 'object') {
+        // Profile-spot records (Dec 27, 2026): keys are identifier keys
+        // ("email:..." / "phone:..."); anything else is dropped, and
+        // every record is re-cleaned field by field.
+        for (const [key, p] of Object.entries(parsed.profiles)) {
+          if (!/^(email|phone):/.test(key) || key.length > MAX_FIELD_LEN + 8) continue;
+          const c = cleanProfile(p);
+          if (c) state.profiles[key] = c;
         }
       }
       if (Array.isArray(parsed.messages)) {
@@ -477,6 +544,13 @@ function mergeStateSnapshot(incoming) {
   }
   for (const key of ['friendSettings', 'reqOutcomes', 'reqDaily', 'roomMates']) {
     for (const [id, v] of Object.entries(inc[key])) if (!(id in state[key])) state[key][id] = v;
+  }
+  // Profile-spot records (Dec 27, 2026): fill missing keys; when both
+  // sides hold a record, the newer updatedAt wins — a merge can never
+  // roll a person's profile back to an older copy.
+  for (const [key, p] of Object.entries(inc.profiles)) {
+    const live = state.profiles[key];
+    if (!live || String(p.updatedAt || '') > String(live.updatedAt || '')) state.profiles[key] = p;
   }
 }
 
@@ -3178,6 +3252,47 @@ const server = http.createServer((req, res) => {
       state.friendSettings[deviceId] = next;
       saveState();
       sendJson(res, 200, { ok: true, settings: next });
+    });
+    return;
+  }
+
+  // Profile spot (Dec 27, 2026 — Matthew's ruling: the profile is tied
+  // to the email you sign in with). Two routes, both POST so the
+  // identifier rides in the body, never in a URL:
+  //   POST /profile/get  { kind: "email"|"phone", id } -> { ok, profile|null }
+  //   POST /profile/save { kind, id, profile: { name, pic, age, status, about, figure } }
+  // Answers carry the profile fields ONLY — never the identifier, never
+  // the storage key (his settled rule: emails and phone numbers are
+  // never shown anywhere). There is deliberately no list or lookup
+  // route: a person can only read or write the profile of the
+  // identifier they signed in with.
+  if (req.method === 'POST' && pathname === '/profile/get') {
+    readJsonBody(req, MAX_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const key = profileKeyFor(body.kind, body.id);
+      if (!key) { sendJson(res, 400, { ok: false, error: 'a valid email or phone identifier is required' }); return; }
+      sendJson(res, 200, { ok: true, profile: state.profiles[key] || null });
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/profile/save') {
+    readJsonBody(req, MAX_PROFILE_BODY_BYTES, (err, body) => {
+      if (err === 'too large') { sendJson(res, 413, { ok: false, error: 'body too large' }); return; }
+      if (err) { sendJson(res, 400, { ok: false, error: err }); return; }
+      const key = profileKeyFor(body.kind, body.id);
+      if (!key) { sendJson(res, 400, { ok: false, error: 'a valid email or phone identifier is required' }); return; }
+      if (!body.profile || typeof body.profile !== 'object') { sendJson(res, 400, { ok: false, error: 'profile is required (object)' }); return; }
+      if (typeof body.profile.pic === 'string' && body.profile.pic.length > MAX_PROFILE_PIC_LEN) {
+        sendJson(res, 400, { ok: false, error: 'picture is too large — the app downscales it before sending' });
+        return;
+      }
+      const rec = cleanProfile(body.profile);
+      rec.updatedAt = new Date().toISOString();
+      state.profiles[key] = rec;
+      saveState();
+      sendJson(res, 200, { ok: true, profile: rec });
     });
     return;
   }
