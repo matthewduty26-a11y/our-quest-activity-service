@@ -1488,12 +1488,20 @@ setInterval(() => {
 const PRESENCE_TTL_MS = 75 * 1000;
 const presence = new Map(); // deviceId -> { room, ts, ip } — memory only
 
-function presenceBeat(deviceId, room, ip) {
+function presenceBeat(deviceId, room, ip, pos) {
   if (!room) {
     presence.delete(deviceId);
     return;
   }
-  presence.set(deviceId, { room, ts: Date.now(), ip: ip || '' });
+  // Game presence (Dec 29): a beat may carry a validated pose for one
+  // of the games (cleanPos, below). It rides this same in-memory entry
+  // and the same TTL — never on disk. The pose survives only while the
+  // device stays in the same room; a room change or a checkout clears
+  // it, so nobody ghosts in a game they have left. Beats with no pose
+  // (every platform room) behave exactly as before.
+  const prev = presence.get(deviceId);
+  const keep = pos && prev && prev.room === room ? pos : (pos || null);
+  presence.set(deviceId, { room, ts: Date.now(), ip: ip || '', pos: keep });
 }
 
 function roomsNow() {
@@ -1524,6 +1532,56 @@ function presenceIpsByRoom() {
     if (!byRoom[p.room].includes(p.ip)) byRoom[p.room].push(p.ip);
   }
   return byRoom;
+}
+
+// ---------- game presence (Dec 29, Matthew's build order) ----------
+// The one named exception to "numbers only, no names" above — and it
+// is Matthew's own order: inside the two GAMES (Quest Royal, Quest
+// Animals and Epic Trails) players see EACH OTHER, as figures with
+// their door names, moving as they move. A game beat is the ordinary
+// presence heartbeat plus a pose. The pose is memory-only like the
+// rest of presence, and it is only handed back out (a) for the game
+// it belongs to, (b) while it is fresh (GAME_POS_TTL_MS), and (c)
+// with the identity resolved HERE from the /people record — the name
+// a player is shown under is the name they gave at the front door,
+// never a name their client sent. No IP is ever part of a player
+// entry: ipsByRoom above stays Matthew's stat board only.
+
+const GAME_POS_TTL_MS = 10 * 1000; // a pose is "where they are" for 10s
+const GAME_IDS = { royal: 'Quest Royal', park: 'Quest Animals and Epic Trails' };
+
+function cleanPos(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const g = cleanField(raw.g);
+  if (!GAME_IDS[g]) return null;
+  const num = (v, lo, hi) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : null;
+  };
+  const x = num(raw.x, -2000, 2000), y = num(raw.y, -500, 2000), z = num(raw.z, -2000, 2000);
+  const a = num(raw.a, -1000, 1000);
+  if (x === null || y === null || z === null || a === null) return null;
+  return { g, x, y, z, a, m: raw.m === 'bike' ? 'bike' : 'foot' };
+}
+
+function gamePlayers(g) {
+  const room = GAME_IDS[g];
+  if (!room) return null;
+  const cutoff = Date.now() - GAME_POS_TTL_MS;
+  const out = [];
+  for (const [deviceId, p] of presence) {
+    if (p.room !== room || !p.pos || p.pos.g !== g || p.ts < cutoff) continue;
+    const info = personInfo(deviceId);
+    out.push({
+      id: deviceId,
+      name: info ? info.name : 'Guest',
+      pic: info ? info.pic : '',
+      shape: info ? info.shape : 'circle',
+      x: p.pos.x, y: p.pos.y, z: p.pos.z, a: p.pos.a, m: p.pos.m,
+      ts: new Date(p.ts).toISOString(),
+    });
+  }
+  return out;
 }
 
 // ---------- friend finding (2026-12-11, Matthew's build order) ----------
@@ -2900,7 +2958,7 @@ const server = http.createServer((req, res) => {
       }
       const room = cleanField(body.room); // null when empty/missing = check-out
       noteIp(deviceId, req);
-      presenceBeat(deviceId, room, clientIp(req));
+      presenceBeat(deviceId, room, clientIp(req), room ? cleanPos(body.pos) : null);
       if (room) noteRoomMates(deviceId, room); // friend finding: remember who shared this room
       // A heartbeat is real activity (added 2026-12-09, counter fix):
       // count the device among the known devices and let the server's
@@ -2921,7 +2979,13 @@ const server = http.createServer((req, res) => {
   // not want the full /totals payload.
   if (req.method === 'GET' && pathname === '/presence') {
     const now = roomsNow();
-    sendJson(res, 200, { ok: true, roomsNow: now.roomsNow, inRoomsNow: now.inRoomsNow, ipsByRoom: presenceIpsByRoom() });
+    const answer = { ok: true, roomsNow: now.roomsNow, inRoomsNow: now.inRoomsNow, ipsByRoom: presenceIpsByRoom() };
+    // Game presence (Dec 29): ?game=royal|park adds that game's player
+    // list. No parameter (or an unknown game) = the answer is exactly
+    // as before, for every existing consumer.
+    const players = gamePlayers(url.searchParams.get('game'));
+    if (players) answer.players = players;
+    sendJson(res, 200, answer);
     return;
   }
 
