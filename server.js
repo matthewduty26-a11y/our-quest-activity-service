@@ -37,7 +37,7 @@ const FOUND_US_CHOICES = ['friend', 'facebook', 'play', 'youtube', 'search', 'st
 // inside CineQuest); anything else is refused, so the bucket can
 // only ever hold real app names.
 const APP_OPEN_NAMES = [
-  'Home — Posting Wall', 'Home', 'Quest Flips', 'Business Center', 'Quest Tickets and Merch', 'CineQuest', 'Quest Mail', 'Buddy Messages', 'Complaints Box', 'News', 'Community News', 'House Rules', 'Idea Center', 'Settings', 'Moose', 'Video Editor', 'Face Fun', 'Builders Board', 'Work Board', 'Lawn Care Board', 'Neighbor Hands', 'Hour Bank', 'Quest Family and Care', 'Village Stroll', 'The Park', 'Creators Collide', 'Birthday Wall', 'True Price Meter', 'Quest Market and Trail', 'Lost Lantern', 'Quest Purse', 'Porch Clubs', 'Borrow Barn', 'Free Porch', 'Town RSVP', 'Our Quest Ave.', 'Wish Compass', 'Convenient Spots', 'Check Your Neighborhood', 'Boost Button', 'Everything Pass', 'Crew of Two', 'Giant Chest Day', 'Village Green Board', 'Question of the Day', 'Quest DJ Booth', 'Treasure Tags', 'Style Quest Boards', 'Been-There Circles', 'My Quest Home Base', 'Maker How-To Shelf', 'Quest Stall Room', 'Shop Scribbles', 'Quest Endorsements', 'Treasure Box Club', 'One Honest Grade', 'Reunion Rooms', 'Almost Met You', 'Captain\'s Passport', 'Kick It', 'Compadres', 'Shop', 'Quest Retro Games and Media',
+  'Home — Posting Wall', 'Home', 'Quest Flips', 'Business Center', 'Quest Tickets and Merch', 'CineQuest', 'CineQuest Games', 'CineQuest Movies', 'Quest Mail', 'Bros Mail', 'Buddy Messages', 'Complaints Box', 'News', 'Community News', 'House Rules', 'Idea Center', 'Settings', 'Moose', 'Video Editor', 'Face Fun', 'Builders Board', 'Work Board', 'Lawn Care Board', 'Neighbor Hands', 'Hour Bank', 'Quest Family and Care', 'Village Stroll', 'The Park', 'Creators Collide', 'Birthday Wall', 'True Price Meter', 'Quest Market and Trail', 'Lost Lantern', 'Quest Purse', 'Porch Clubs', 'Borrow Barn', 'Free Porch', 'Town RSVP', 'Our Quest Ave.', 'Wish Compass', 'Convenient Spots', 'Check Your Neighborhood', 'Boost Button', 'Everything Pass', 'Crew of Two', 'Giant Chest Day', 'Village Green Board', 'Question of the Day', 'Quest DJ Booth', 'Treasure Tags', 'Style Quest Boards', 'Been-There Circles', 'My Quest Home Base', 'Maker How-To Shelf', 'Quest Stall Room', 'Shop Scribbles', 'Quest Endorsements', 'Treasure Box Club', 'One Honest Grade', 'Reunion Rooms', 'Almost Met You', 'Captain\'s Passport', 'Kick It', 'Compadres', 'Shop', 'Quest Retro Games and Media',
 ];
 const MAX_BODY_BYTES = 16 * 1024; // events are tiny; reject anything bigger
 const MAX_FIELD_LEN = 128;
@@ -102,7 +102,7 @@ function emptyState() {
     vrEntries: 0, // total VR sessions actually entered, platform-wide (Dec 19, Matthew: "keep count on that too" — a count only)
     vrAreas: { town: 0, game: 0 }, // the same VR entries split by where they stepped in: the town or the game
     foundUs: { friend: 0, facebook: 0, play: 0, youtube: 0, search: 0, stumbled: 0 }, // "How did you find us?" — the door's one question (Dec 26): aggregate counts per choice, nothing per-person
-    appOpens: { 'Home — Posting Wall': 0, 'Home': 0, 'Quest Flips': 0, 'Business Center': 0, 'Quest Tickets and Merch': 0, 'CineQuest': 0, 'Quest Mail': 0, 'Buddy Messages': 0, 'Complaints Box': 0, 'News': 0, 'Community News': 0, 'House Rules': 0, 'Idea Center': 0, 'Settings': 0, 'Moose': 0, 'Video Editor': 0, 'Face Fun': 0, 'Builders Board': 0, 'Work Board': 0, 'Lawn Care Board': 0, 'Neighbor Hands': 0, 'Hour Bank': 0, 'Quest Family and Care': 0, 'Village Stroll': 0, 'The Park': 0, 'Creators Collide': 0, 'Birthday Wall': 0, 'True Price Meter': 0, 'Quest Market and Trail': 0, 'Lost Lantern': 0, 'Quest Purse': 0, 'Porch Clubs': 0, 'Borrow Barn': 0, 'Free Porch': 0, 'Town RSVP': 0, 'Our Quest Ave.': 0, 'Wish Compass': 0, 'Convenient Spots': 0, 'Check Your Neighborhood': 0, 'Boost Button': 0, 'Everything Pass': 0, 'Crew of Two': 0, 'Giant Chest Day': 0, 'Village Green Board': 0, 'Question of the Day': 0, 'Quest DJ Booth': 0, 'Treasure Tags': 0, 'Style Quest Boards': 0, 'Been-There Circles': 0, 'My Quest Home Base': 0, 'Maker How-To Shelf': 0, 'Quest Stall Room': 0, 'Shop Scribbles': 0, 'Quest Endorsements': 0, 'Treasure Box Club': 0, 'One Honest Grade': 0, 'Reunion Rooms': 0, 'Almost Met You': 0, 'Captain\'s Passport': 0, 'Kick It': 0, 'Compadres': 0, 'Shop': 0, 'Quest Retro Games and Media': 0 }, // per-app open counts (Dec 26): aggregate opens per app name, nothing per-person
+    appOpens: { 'Home — Posting Wall': 0, 'Home': 0, 'Quest Flips': 0, 'Business Center': 0, 'Quest Tickets and Merch': 0, 'CineQuest': 0, 'CineQuest Games': 0, 'CineQuest Movies': 0, 'Quest Mail': 0, 'Bros Mail': 0, 'Buddy Messages': 0, 'Complaints Box': 0, 'News': 0, 'Community News': 0, 'House Rules': 0, 'Idea Center': 0, 'Settings': 0, 'Moose': 0, 'Video Editor': 0, 'Face Fun': 0, 'Builders Board': 0, 'Work Board': 0, 'Lawn Care Board': 0, 'Neighbor Hands': 0, 'Hour Bank': 0, 'Quest Family and Care': 0, 'Village Stroll': 0, 'The Park': 0, 'Creators Collide': 0, 'Birthday Wall': 0, 'True Price Meter': 0, 'Quest Market and Trail': 0, 'Lost Lantern': 0, 'Quest Purse': 0, 'Porch Clubs': 0, 'Borrow Barn': 0, 'Free Porch': 0, 'Town RSVP': 0, 'Our Quest Ave.': 0, 'Wish Compass': 0, 'Convenient Spots': 0, 'Check Your Neighborhood': 0, 'Boost Button': 0, 'Everything Pass': 0, 'Crew of Two': 0, 'Giant Chest Day': 0, 'Village Green Board': 0, 'Question of the Day': 0, 'Quest DJ Booth': 0, 'Treasure Tags': 0, 'Style Quest Boards': 0, 'Been-There Circles': 0, 'My Quest Home Base': 0, 'Maker How-To Shelf': 0, 'Quest Stall Room': 0, 'Shop Scribbles': 0, 'Quest Endorsements': 0, 'Treasure Box Club': 0, 'One Honest Grade': 0, 'Reunion Rooms': 0, 'Almost Met You': 0, 'Captain\'s Passport': 0, 'Kick It': 0, 'Compadres': 0, 'Shop': 0, 'Quest Retro Games and Media': 0 }, // per-app open counts (Dec 26): aggregate opens per app name, nothing per-person
     parachuteJumps: 0, // total Tower parachute jumps that reached the ground, platform-wide (Dec 24 — a count only)
     parachuteJumpers: {}, // anonymous per-device token -> first jump ISO timestamp (the "how many people" count — tokens only: no names, no IPs, no user agents)
     posts: [], // wall posts, oldest first: { id, deviceId, name, text, ts, edited, codeCard? }
@@ -1745,6 +1745,20 @@ function uniquePersonByName(name) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+// The id a /friend add points at, turned into a real deviceId on this
+// server — or null when it points at nobody we know. A plain deviceId
+// resolves to itself. The platform pages send the short name "matthew"
+// for the host, which is Matthew's own person record (the person named
+// "Matthew Duty"); the game pages send "mate", which names nobody
+// registered here, so it stays count-only until it can be resolved
+// honestly — never guessed at, never stored as a junk entry.
+function resolveFriendTarget(friendId) {
+  if (!friendId) return null;
+  if (state.people[friendId]) return friendId;
+  if (friendId === 'matthew') return uniquePersonByName('Matthew Duty');
+  return null;
+}
+
 // ---------- Neocities views / hits (for Matthew's stat board) ----------
 // GET /views reads the Neocities site-info API from here and hands
 // back { views, hits }. Neocities sends no CORS headers, so a browser
@@ -2741,10 +2755,18 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // POST /friend { deviceId, friendId? } — one friend add/request was
-  // accepted on a visitor's device. The chart needs the real platform
-  // total, so this is a plain counter: friendId is accepted for future
-  // use but deliberately NOT stored — no social graph, no names.
+  // POST /friend { deviceId, friendId? } — one friend add happened on
+  // a visitor's device (the platform and game pages fire this for
+  // their standing automatic pairings). The chart needs the real
+  // platform total, so the counter always moves. Since 2026-12-30 the
+  // add is also STORED: when friendId resolves to a real person on
+  // this server, the two become friends both ways in state.friends —
+  // the same store /friends/list reads — so the add shows up in the
+  // person's friends, not just in the count. (Before this, the add was
+  // counted but never stored, and every friends list came back empty.)
+  // Adds stay AUTOMATIC (Matthew's rule): no request, no approval, no
+  // waiting. An id that resolves to nobody stays count-only, exactly
+  // as before — no junk entries.
   // A friend add is also "doing something", so the device joins the
   // devices set like it does for posts and events.
   if (req.method === 'POST' && pathname === '/friend') {
@@ -2761,6 +2783,11 @@ const server = http.createServer((req, res) => {
       if (!deviceId) {
         sendJson(res, 400, { ok: false, error: 'deviceId is required (string, max 128 chars)' });
         return;
+      }
+      const targetId = resolveFriendTarget(cleanField(body.friendId));
+      if (targetId && targetId !== deviceId) {
+        addToList(state.friends, deviceId, targetId);
+        addToList(state.friends, targetId, deviceId);
       }
       state.friendAdds += 1;
       state.devices[deviceId] = new Date().toISOString();
