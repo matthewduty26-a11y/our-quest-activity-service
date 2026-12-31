@@ -1755,7 +1755,14 @@ function uniquePersonByName(name) {
 function resolveFriendTarget(friendId) {
   if (!friendId) return null;
   if (state.people[friendId]) return friendId;
-  if (friendId === 'matthew') return uniquePersonByName('Matthew Duty');
+  if (friendId === 'matthew') {
+    // Matthew has checked in from many devices, so his name sits on
+    // many person records and a unique-name lookup finds nobody.
+    // "matthew" means his main record — the device he posts from.
+    const main = state.people['oq-eeq0kk0nmkvo'];
+    if (main && /matthew/i.test(main.name || '')) return 'oq-eeq0kk0nmkvo';
+    return uniquePersonByName('Matthew Duty');
+  }
   return null;
 }
 
